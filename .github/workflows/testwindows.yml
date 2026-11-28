@@ -255,8 +255,10 @@ jobs:
 
 
   # LiberNT, the ReactOS fork, rides the same anyvmtd telnet channel and
-  # --sync tar as reactos above. Both of its arches: x86_64 under WHPX,
-  # aarch64 under TCG.
+  # --sync tar as reactos above. x86_64 only, under WHPX: no guest runs
+  # aarch64 on this host (the windows job above is x86_64-only too), and
+  # anyvm finds no aarch64 UEFI firmware in the choco QEMU install
+  # ("aarch64 UEFI firmware not found", run 46142191762).
   libernt:
     if: >-
       ${{ github.event_name != 'push'
@@ -265,31 +267,18 @@ jobs:
                  || contains(github.event.head_commit.message, '[testos=libernt]') )
             && ( !contains(github.event.head_commit.message, '[testhost=')
                  || contains(github.event.head_commit.message, '[testhost=win') )
+            && ( !contains(github.event.head_commit.message, '[testarch=')
+                 || contains(github.event.head_commit.message, '[testarch=x86_64]')
+                 || contains(github.event.head_commit.message, '[testarch=amd64]') )
              ) }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: ["x86_64", "aarch64"]
     runs-on: windows-latest
-    name: Test libernt tar ${{ matrix.arch }}
+    name: Test libernt tar
     timeout-minutes: 40
     env:
       GH_TOKEN: ${{ secrets.GH_TOKEN }}
-      # The [testarch=] filter, per leg (a job-level `if` cannot read the
-      # matrix); same rule as testrun.yml, amd64 / arm64 accepted.
-      LEG_SELECTED: >-
-        ${{ github.event_name != 'push'
-            || !contains(github.event.head_commit.message, '[testarch=')
-            || contains(github.event.head_commit.message, format('[testarch={0}]', matrix.arch))
-            || ( matrix.arch == 'x86_64'
-                 && contains(github.event.head_commit.message, '[testarch=amd64]') )
-            || ( matrix.arch == 'aarch64'
-                 && contains(github.event.head_commit.message, '[testarch=arm64]') ) }}
     steps:
     - uses: actions/checkout@v7
-      if: env.LEG_SELECTED == 'true'
     - name: Install dependencies
-      if: env.LEG_SELECTED == 'true'
       shell: bash
       run: |
         for i in 1 2 3; do
@@ -299,7 +288,6 @@ jobs:
         done
         exit 1
     - name: Boot LiberNT and verify telnet exec + tar sync
-      if: env.LEG_SELECTED == 'true'
       shell: bash
       run: |
         set -e
@@ -308,7 +296,7 @@ jobs:
         echo "anyvm" > ${mountdir}/justcheck.txt
         mkdir -p ../test_output
         python anyvm.py --debug --data-dir ../test_output --os libernt \
-          --arch "${{ matrix.arch }}" --ssh-port 10023 -d --boot-timeout-sec 1500 \
+          --arch x86_64 --ssh-port 10023 -d --boot-timeout-sec 1500 \
           --sync tar -v "${mountdir}:C:\work"
         echo "===============verify telnet exec + tar-synced marker"
         python - <<'PY'

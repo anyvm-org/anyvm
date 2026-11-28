@@ -179,8 +179,6 @@ DEFAULT_BUILDER_VERSIONS = {
     "nextbsd": "2.0.4",
     "opnsense": "2.0.0",
     "reactos": "2.0.3",
-    # anyvm-org/libernt-builder release v2.0.0 must exist before this
-    # anyvm.py is published.
     "libernt": "2.0.0",
     "riscos": "2.0.1",
     "redox": "2.0.1"
