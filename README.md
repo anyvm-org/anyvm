@@ -6,7 +6,7 @@
 per-guest notes, the full CLI reference and troubleshooting, in English and
 Chinese.
 
-anyvm is a single-file tool for bootstrapping BSD, Illumos, Linux, Haiku, GNU Hurd, Plan 9, ReactOS, RISC OS and Redox OS guests with QEMU on Linux, macOS, and Windows. It downloads cloud images, sets up firmware, and starts the VM with sane defaults so you can focus on the guest.
+anyvm is a single-file tool for bootstrapping BSD, Illumos, Linux, Haiku, GNU Hurd, Plan 9, ReactOS, LiberNT, RISC OS and Redox OS guests with QEMU on Linux, macOS, and Windows. It downloads cloud images, sets up firmware, and starts the VM with sane defaults so you can focus on the guest.
 
 ## 1. Quick launch
 
@@ -134,6 +134,9 @@ python3 anyvm.py --os plan9                           # Plan 9 (9front, amd64)
 
 python3 anyvm.py --os reactos                         # ReactOS (i386 only, tech preview)
 
+python3 anyvm.py --os libernt                         # LiberNT, a ReactOS fork (x86_64, tech preview)
+python3 anyvm.py --os libernt --arch aarch64
+
 python3 anyvm.py --os riscos                          # RISC OS (32-bit armv7 only)
 
 python3 anyvm.py --os redox                           # Redox OS (Rust microkernel, x86_64)
@@ -232,6 +235,7 @@ More examples and tags: https://github.com/anyvm-org/docker
 | GNU Hurd (Debian)<br>[![Test Hurd](https://github.com/anyvm-org/anyvm/actions/workflows/hurd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/hurd.yml) | ✅ (+i386) | — | — | — | — | — | — | [![Build Hurd](https://github.com/anyvm-org/hurd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/hurd-builder) |
 | Plan 9 (9front)<br>[![Test Plan 9](https://github.com/anyvm-org/anyvm/actions/workflows/plan9.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/plan9.yml) | ✅ | — | — | — | — | — | — | [![Build Plan 9](https://github.com/anyvm-org/plan9-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/plan9-builder) |
 | ReactOS<br>[![Test ReactOS](https://github.com/anyvm-org/anyvm/actions/workflows/reactos.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/reactos.yml) | ✅ (i386 only) | — | — | — | — | — | — | [![Build ReactOS](https://github.com/anyvm-org/reactos-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/reactos-builder) |
+| LiberNT<br>[![Test LiberNT](https://github.com/anyvm-org/anyvm/actions/workflows/libernt.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/libernt.yml) | ✅ | ✅ | — | — | — | — | — | [![Build LiberNT](https://github.com/anyvm-org/libernt-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/libernt-builder) |
 | RISC OS<br>[![Test RISC OS](https://github.com/anyvm-org/anyvm/actions/workflows/riscos.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/riscos.yml) | — | ✅ (armv7 only) | — | — | — | — | — | [![Build RISC OS](https://github.com/anyvm-org/riscos-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/riscos-builder) |
 | Redox OS<br>[![Test Redox](https://github.com/anyvm-org/anyvm/actions/workflows/redox.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/redox.yml) | ✅ | — | — | — | — | — | — | [![Build Redox](https://github.com/anyvm-org/redox-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/redox-builder) |
 
@@ -249,6 +253,8 @@ Each column also covers the 32-bit member of its own family, marked in the cell 
 | Windows x86_64 WSL | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 i386 guests (ReactOS, and Hurd's i386 image) follow the `x86_64 guests` column: they run `qemu-system-i386`, which ships in the same QEMU package as the x86_64 emulator, so any host that runs x86_64 guests runs i386 guests too. On a Windows host anyvm launches them on `qemu-system-x86_64.exe` instead and says so, because Windows QEMU builds WHPX into that binary only.
+
+LiberNT x86_64 is the one guest that skips KVM on some Linux hosts: when the host is an AMD CPU running as a Hyper-V guest (WSL2, or a Linux VM on Hyper-V or Azure), anyvm runs it under TCG and says so, unless `--cpu-type` is given. Hyper-V's nested AMD-V now and then lets a guest write to CR8 through without the VM exit KVM asked for, KVM then puts its stale value back, and LiberNT's Debug kernel bug-checks on the IRQL mismatch about 30 seconds into every boot. Intel hosts and bare-metal AMD hosts keep KVM.
 
 
 ## 6. Install dependencies
@@ -345,7 +351,7 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
 ### Required
 
 - `--os <name>`: Target guest OS (required).
-  - Supported: `freebsd` / `hardenedbsd` / `hyprbsd` / `opnsense` / `ghostbsd` / `openbsd` / `netbsd` / `dragonflybsd` / `midnightbsd` / `nextbsd` / `solaris` / `omnios` / `openindiana` / `tribblix` / `haiku` / `ubuntu` / `debian` / `rockylinux` / `almalinux` / `openeuler` / `alpine` / `blissos` / `hurd` / `plan9` / `reactos` / `riscos` / `redox`
+  - Supported: `freebsd` / `hardenedbsd` / `hyprbsd` / `opnsense` / `ghostbsd` / `openbsd` / `netbsd` / `dragonflybsd` / `midnightbsd` / `nextbsd` / `solaris` / `omnios` / `openindiana` / `tribblix` / `haiku` / `ubuntu` / `debian` / `rockylinux` / `almalinux` / `openeuler` / `alpine` / `blissos` / `hurd` / `plan9` / `reactos` / `libernt` / `riscos` / `redox`
   - Example:
     - `python3 anyvm.py --os freebsd`
 
@@ -495,7 +501,7 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
 - `--sync <mode>`: Sync mechanism used for `-v`. Strictly validated.
   - Supported: `rsync` (default), `sshfs`, `nfs`, `sys-nfs`, `scp`, `tar`, `9p`. Empty string also defaults to `rsync`. Any other value will cause an error.
   - `9p` is the Plan 9 (9front) folder-sync backend and its default: the host mounts the guest's exportfs 9P share over the Linux kernel v9fs client (`mount -t 9p`, needs root/sudo), so it works on a **Linux host only**. On Windows/macOS hosts a plan9 guest still boots and runs commands, but `-v` folder sync is skipped.
-  - `tar` streams each `-v` tree as a ustar archive over the guest's own remote-exec channel (ssh where there is an sshd, otherwise the guest's telnetd): host -> guest at boot, then guest -> host once the passthrough command finishes. It is a one-shot copy in each direction, not a live mount, so it needs no mount privileges and no host kernel support and works from a Linux, macOS or Windows host. The pull-back is skipped in `--detach` mode (the VM stays up for later commands) and when no guest command ran. It is the default, and the only backend, for the three guests with no sshd at all: ReactOS ships no sshd, no 9P client and no working NFS client; RISC OS ships no remote-access server of any kind (its whole networking stack is clients plus SMB and Acorn Access); and Redox OS ships none either. So `rsync` / `sshfs` / `scp` / `nfs` are unavailable on all three. On RISC OS and Redox the far side of the telnet channel is not a stock telnetd but the builder's own agent, which parses the tar command itself rather than handing it to a shell. Guest paths follow the guest: RISC OS paths on RISC OS (`$.work`, not `/work`), ordinary Unix paths on Redox (`/work`).
+  - `tar` streams each `-v` tree as a ustar archive over the guest's own remote-exec channel (ssh where there is an sshd, otherwise the guest's telnetd): host -> guest at boot, then guest -> host once the passthrough command finishes. It is a one-shot copy in each direction, not a live mount, so it needs no mount privileges and no host kernel support and works from a Linux, macOS or Windows host. The pull-back is skipped in `--detach` mode (the VM stays up for later commands) and when no guest command ran. It is the default, and the only backend, for the four guests with no sshd at all: ReactOS ships no sshd, no 9P client and no working NFS client; LiberNT, its fork, ships no sshd either and is driven over the same baked telnet server; RISC OS ships no remote-access server of any kind (its whole networking stack is clients plus SMB and Acorn Access); and Redox OS ships none either. So `rsync` / `sshfs` / `scp` / `nfs` are unavailable on all four. On RISC OS and Redox the far side of the telnet channel is not a stock telnetd but the builder's own agent, which parses the tar command itself rather than handing it to a shell. Guest paths follow the guest: RISC OS paths on RISC OS (`$.work`, not `/work`), ordinary Unix paths on Redox (`/work`).
   - `nfs` runs the bundled user-space NFS server ([anyvm-org/nfsd](https://github.com/anyvm-org/nfsd), a single pure-Python file downloaded on demand, serving NFSv3/v4 plus a portmapper): no kernel nfsd, no root needed, works on Linux/macOS/Windows hosts (`mynfs` is an accepted alias). Most guests mount it with their NFSv4 client (FreeBSD family, illumos family, Linux). OpenBSD/NetBSD/DragonFlyBSD guests are NFSv3-only and mount it through its portmapper on port 111 -- free and unprivileged on Windows/macOS hosts, but usually owned by the system rpcbind (or root-only) on Linux hosts: use `sys-nfs` for these three guests on a Linux host. There is no automatic fallback between the two backends.
   - `sys-nfs` forces the host kernel NFS server for every guest. Needs a Linux host with root/sudo and the kernel NFS server installed; not available on macOS/Windows hosts.
   - Examples:
@@ -504,6 +510,7 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
     - `python3 anyvm.py --os freebsd --sync nfs -v D:\\data:/data`
     - `python3 anyvm.py --os plan9 --sync 9p -v $(pwd):/usr/glenda/work` (Linux host)
     - `python3 anyvm.py --os reactos --sync tar -v $(pwd):C:\work` (the ReactOS default; the guest side is a Windows-style path)
+    - `python3 anyvm.py --os libernt --sync tar -v $(pwd):C:\work` (the LiberNT default; same channel and paths as ReactOS)
     - `python3 anyvm.py --os redox --sync tar -v $(pwd):/work` (the Redox default; ordinary Unix paths)
 
 ### Console / display / debugging
@@ -590,10 +597,14 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
     `-- sh -c 'exit 42'` arrives as `sh -c exit 42` and exits 0. Wrap the whole
     snippet in one argument -- `-- "sh -c 'exit 42'"` -- or use `sh -lc "..."`
     as in the examples above.
-  - The four guests reached over telnet rather than ssh (Plan 9, ReactOS,
-    RISC OS, Redox) have no exit-status channel in that protocol, so they
-    report `0` for a command that ran and `255` only if the session itself
-    failed -- never the command's own status.
+  - The five guests reached over telnet rather than ssh (Plan 9, ReactOS,
+    LiberNT, RISC OS, Redox) have no exit-status channel in that protocol,
+    so anyvm chains a completion marker onto the command. Plan 9, ReactOS,
+    LiberNT and Redox report `0` when it succeeded and `1` when it failed
+    (pass/fail only, not the command's own number); RISC OS always reports
+    `0`, because its agent cannot express a status. On every one of them,
+    `124` means the command did not finish within `--exec-timeout-sec` and
+    `255` means the telnet session itself failed.
 
 
 
