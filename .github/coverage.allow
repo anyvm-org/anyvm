@@ -85,6 +85,16 @@ reactos * test.yml
 reactos * testmacos.yml
 reactos * testwindows.yml
 
+# libernt: the ReactOS fork, driven the same way -- libernt-builder bakes a
+# no-login anyvmtd telnet server and a busybox-w32 tar into upstream's
+# pre-installed image, there is no sshd, and the only sync backend is tar
+# (releases.json sync=tar). So, as for reactos, test.yml, testmacos.yml and
+# testwindows.yml each carry a dedicated "libernt" job that verifies boot +
+# telnet exec + tar sync on that host, and libernt.yml covers both arches.
+libernt * test.yml
+libernt * testmacos.yml
+libernt * testwindows.yml
+
 # riscos: two independent reasons, and neither is a hole worth filling.
 #
 # (1) No sshd. RISC OS ships no remote-access server of ANY kind -- its whole

@@ -141,6 +141,17 @@ SSH_KNOWN_HOSTS_NULL = "NUL" if IS_WINDOWS else "/dev/null"
 
 OPENBSD_E1000_RELEASES = {"7.3", "7.4", "7.5", "7.6"}
 
+# NT-family guests driven over anyvmtd: a no-login Win32 telnet server on
+# guest port 23 that hands each connection to cmd.exe over plain pipes (no
+# pty), with busybox-w32 baked at C:\anyvm\tar.exe for --sync tar and
+# Windows-style guest paths (C:\...). ReactOS and its fork LiberNT share that
+# whole channel, and the NT device set that goes with it (std VGA, e1000,
+# localtime RTC without driftfix, no virtio-rng/balloon), so every site that
+# is about "an NT guest behind anyvmtd" tests this tuple instead of naming
+# one OS. What differs between them (arch, disk bus, memory cap) stays
+# per-OS at its own site.
+NT_TELNET_OSES = ("reactos", "libernt")
+
 
 DEFAULT_BUILDER_VERSIONS = {
     "freebsd": "2.2.9",
@@ -168,6 +179,9 @@ DEFAULT_BUILDER_VERSIONS = {
     "nextbsd": "2.0.4",
     "opnsense": "2.0.0",
     "reactos": "2.0.3",
+    # anyvm-org/libernt-builder release v2.0.0 must exist before this
+    # anyvm.py is published.
+    "libernt": "2.0.0",
     "riscos": "2.0.1",
     "redox": "2.0.1"
 }
@@ -2891,7 +2905,7 @@ Options:
                          Supported: freebsd, hardenedbsd, hyprbsd, opnsense, ghostbsd, midnightbsd,
                                     nextbsd, openbsd, netbsd, dragonflybsd, solaris, omnios, openindiana,
                                     tribblix, haiku, ubuntu, debian, rockylinux, almalinux, openeuler,
-                                    alpine, blissos, hurd, plan9, reactos, riscos, redox
+                                    alpine, blissos, hurd, plan9, reactos, libernt, riscos, redox
   --release <ver>        OS Release version (e.g., 15.0, 7.4).
                          If invalid or omitted, tries to detect from available releases.
   --arch <arch>          Architecture: x86_64, i386, aarch64, riscv64, sparc64, powerpc64,
@@ -2996,7 +3010,7 @@ Options:
   --boot-timeout-sec <n> Boot timeout in seconds before QEMU is killed and retried once.
                          Default: 600.
   --exec-timeout-sec <n> Max seconds to wait for a telnet-guest command
-                         (plan9/reactos/riscos/redox) to finish. Default: 7200.
+                         (plan9/reactos/libernt/riscos/redox) to finish. Default: 7200.
   --attach               Do not boot anything: talk to an already-running
                          telnet-transport guest at --ssh-port. With '-- <cmd>'
                          runs the command and exits with its status; with
@@ -5114,6 +5128,67 @@ def host_nested_amd_with_avx512():
             and "hypervisor" in info
             and "avx512f" in info)
 
+def host_is_amd_hyperv_guest():
+    """True if this Linux host is an AMD CPU running as a Microsoft Hyper-V
+    guest: WSL2, or a Linux VM on Hyper-V / Azure.
+
+    KVM inside such a host runs on Hyper-V's nested AMD-V, which now and
+    then completes an intercepted guest MOV to CR8 without delivering the
+    #VMEXIT to KVM (see libernt_hyperv_amd_accel()). Hyper-V is recognised
+    by devices on its VMBus -- WSL2 has them (no DMI there at all), and a
+    Hyper-V / Azure Linux VM reaches its disks and NICs through them -- or,
+    where a container hides /sys, by a WSL kernel release string. A QEMU/KVM
+    guest built to imitate Hyper-V (hv-* enlightenments plus a vmbus-bridge)
+    also matches; the cost there is TCG instead of KVM for LiberNT only, and
+    --cpu-type keeps KVM. Never raises.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open("/proc/cpuinfo") as f:
+            info = f.read()
+    except Exception:
+        return False
+    # 'hypervisor' is a CPU flag present only when we are ourselves a guest.
+    if "AuthenticAMD" not in info or "hypervisor" not in info:
+        return False
+    try:
+        if len(os.listdir("/sys/bus/vmbus/devices")) > 0:
+            return True
+    except Exception:
+        pass
+    # e.g. "6.18.58.1-microsoft-standard-WSL2": WSL kernels run on Hyper-V.
+    try:
+        with open("/proc/sys/kernel/osrelease") as f:
+            return "microsoft" in f.read().lower()
+    except Exception:
+        return False
+
+def libernt_hyperv_amd_accel(accel, os_name, arch, cputype, probe=None):
+    """Accelerator for LiberNT x86_64 when this host is an AMD Hyper-V guest.
+
+    Returns (accel, message). accel becomes "tcg" instead of "kvm" when
+    the fallback applies (why: see the call site in the accelerator
+    selection); message is the line to log, or None. An explicit --cpu-type
+    keeps KVM -- its model may need KVM ('host' does), and it lets a host
+    whose KVM is fixed opt out. probe stands in for
+    host_is_amd_hyperv_guest() in tests.
+    """
+    if accel != "kvm" or os_name != "libernt" or arch not in ("", "x86_64"):
+        return accel, None
+    if not (probe or host_is_amd_hyperv_guest)():
+        return accel, None
+    if cputype:
+        return accel, ("LiberNT x86_64 on an AMD host that is a Hyper-V guest: "
+                       "keeping KVM because --cpu-type was given. Expect IRQL "
+                       "bug-checks unless this host's KVM reads V_TPR back at "
+                       "every VM exit.")
+    return "tcg", ("LiberNT x86_64 on an AMD host that is a Hyper-V guest "
+                   "(WSL2 / Azure): using TCG. KVM nested on Hyper-V's AMD-V "
+                   "can lose guest CR8 writes, which corrupts LiberNT's IRQL "
+                   "and bug-checks its Debug kernel. Pass --cpu-type to keep "
+                   "KVM.")
+
 # Named CPU models used instead of -cpu host for WHPX, newest first, per
 # host vendor. QEMU's WHPX host-CPUID enumeration path (-cpu host and
 # -cpu max) can wedge the whole QEMU process (validated on a Zen 5 Ryzen
@@ -6260,10 +6335,10 @@ def _telnet_rc_lines(os_name, cmd, marker):
     eventually appears in the output. Returns (lines, has_status).
 
     Per-OS dialects, same survey as telnet_ready():
-      * reactos -- cmd.exe chains with && / ||. cmd echoes the raw command
-        line, so the caret keeps that echo from matching the marker regex
-        while the OUTPUT prints the bare marker (the EXEC^-OK trick from
-        reactos.yml).
+      * reactos, libernt (NT_TELNET_OSES) -- cmd.exe chains with && / ||.
+        cmd echoes the raw command line, so the caret keeps that echo from
+        matching the marker regex while the OUTPUT prints the bare marker
+        (the EXEC^-OK trick from reactos.yml).
       * plan9 (rc) -- chains with && / ||, but a BARE word containing '='
         is an assignment token: unquoted `echo M=0` dies with
         "token '=': syntax error" (probed on a live 9front guest,
@@ -6280,7 +6355,7 @@ def _telnet_rc_lines(os_name, cmd, marker):
         Status itself is not expressible; the marker always says 0."""
     if os_name == "riscos":
         return ([cmd, "Echo {}=0".format(marker)], False)
-    if os_name == "reactos":
+    if os_name in NT_TELNET_OSES:
         return (["{} && echo {}^=0 || echo {}^=1".format(cmd, marker, marker)],
                 True)
     if os_name == "plan9":
@@ -6298,7 +6373,7 @@ def telnet_exec_status(host_port, os_name, cmd, timeout_sec=7200,
     build is neither cut short nor raced by whatever runs next.
 
     Returns (connected, transcript, rc). rc is the guest command's 0/1
-    status where the guest shell can express one (reactos cmd.exe, redox
+    status where the guest shell can express one (reactos/libernt cmd.exe, redox
     ion, plan9 rc), always 0 on riscos (agent has no status channel), 124
     when the marker did not appear within timeout_sec, 255 when the telnet
     session itself broke. The marker lines are stripped from the returned
@@ -6386,8 +6461,10 @@ def telnet_ready(host_port, os_name=None):
     Neither the shell on the far side nor the trick that keeps the guest's own
     echo of the command line from matching is universal:
       * plan9/9front answers with rc, where '' splits the word;
-      * ReactOS answers with cmd.exe, where '' is not a quote at all and the
-        caret is the escape character instead;
+      * ReactOS and LiberNT answer with cmd.exe (behind anyvmtd), where ''
+        is not a quote at all and the caret is the escape character
+        instead; cmd prints the marker right after its prompt
+        ("C:\\>anyvm-ready"), which the substring match below accepts;
       * RISC OS answers with riscos-builder's anyvmd.py, which is NOT a shell.
         It collapses neither '' nor ^, so both of those come back with the
         separator still embedded -- verified against a live guest, which
@@ -6405,7 +6482,7 @@ def telnet_ready(host_port, os_name=None):
         cmds = ["Echo anyvm-ready"]
     else:
         cmds = ["echo anyvm''-ready",     # rc (plan9/9front)
-                "echo anyvm^-ready"]      # cmd.exe (reactos)
+                "echo anyvm^-ready"]      # cmd.exe (reactos, libernt)
     ok, text = telnet_exec(host_port, cmds, settle=2.0, connect_timeout=5)
     return ok and ("anyvm-ready" in text)
 
@@ -6997,7 +7074,7 @@ _DOS_RESERVED_CHARS = '<>:"|?*\\'
 def _guest_uses_dos_names(os_name):
     """True when the guest filesystem follows DOS/Windows naming rules, so
     the archive has to be filtered before it is streamed."""
-    return (os_name or "").lower() in ("reactos",)
+    return (os_name or "").lower() in NT_TELNET_OSES
 
 
 def _dos_name_problem(arcname):
@@ -7247,8 +7324,8 @@ class _StreamTarReader(object):
         self.buf = bytearray()
         self.eof = False
         # skip_echo=False for channels that do not echo the command line
-        # (anyvmtd on reactos: plain pipes, no pty) -- skipping there would
-        # eat archive bytes up to the first 0x0A.
+        # (anyvmtd on reactos/libernt: plain pipes, no pty) -- skipping
+        # there would eat archive bytes up to the first 0x0A.
         self.echo_skipped = not skip_echo
         # Optional early-out probe set by the consumer (the host-tar pump
         # sets it to "has tar exited?"): checked on every idle tick so the
@@ -7322,16 +7399,17 @@ TAR_PUSH_SOCKET_TIMEOUT = 300
 def _tar_push_telnet(host_port, vhost, vguest, excludes=None, debug=False,
                      os_name=None):
     """Push over the guest's telnetd on 127.0.0.1:host_port -- the stream
-    mode for guests with no sshd (plan9/9front rc over its telnetd, reactos
-    cmd.exe over the baked anyvmtd). The extract command runs on the telnet
-    session and the archive bytes follow down the same connection; the
-    success marker is chained onto the command itself (`&& echo ...`) so it
-    only prints when the guest tar exited 0. Telnet is not naturally 8-bit
-    clean: IAC bytes are escaped by doubling and BINARY mode (RFC 856) is
-    requested in both directions up front; a telnetd that refuses BINARY may
-    still cook control bytes in its pty, so the refusal is warned about
-    loudly -- except on reactos, where anyvmtd is pipe-based (no pty), does
-    the IAC IAC unescape itself, and refuses options by design."""
+    mode for guests with no sshd (plan9/9front rc over its telnetd,
+    reactos/libernt cmd.exe over the baked anyvmtd). The extract command
+    runs on the telnet session and the archive bytes follow down the same
+    connection; the success marker is chained onto the command itself
+    (`&& echo ...`) so it only prints when the guest tar exited 0. Telnet
+    is not naturally 8-bit clean: IAC bytes are escaped by doubling and
+    BINARY mode (RFC 856) is requested in both directions up front; a
+    telnetd that refuses BINARY may still cook control bytes in its pty, so
+    the refusal is warned about loudly -- except on reactos/libernt, where
+    anyvmtd is pipe-based (no pty), does the IAC IAC unescape itself, and
+    refuses options by design."""
     IAC, WILL, DO = 255, 251, 253
     try:
         sock = socket.create_connection(("127.0.0.1", int(host_port)), 10)
@@ -7381,7 +7459,7 @@ def _tar_push_telnet(host_port, vhost, vguest, excludes=None, debug=False,
     try:
         sock.sendall(bytes([IAC, WILL, 0, IAC, DO, 0]))
         time.sleep(2.0)  # banner, prompt and option replies settle
-        if not binary['out'] and os_name != "reactos":
+        if not binary['out'] and os_name not in NT_TELNET_OSES:
             log("Warning: the guest telnetd did not acknowledge BINARY mode; "
                 "the tar stream may be corrupted by pty processing.")
         # The whole session is one command line: the shell runs tar, tar
@@ -7391,7 +7469,7 @@ def _tar_push_telnet(host_port, vhost, vguest, excludes=None, debug=False,
         # command line itself cannot match. Leftover archive padding after
         # tar exits is read by the shell as garbage input -- noise, but the
         # marker has printed by then.
-        if os_name == "reactos":
+        if os_name in NT_TELNET_OSES:
             # cmd.exe via anyvmtd; the baked busybox-w32 provides tar.
             #
             # `& if errorlevel 1` rather than a bare `&& echo`: when the
@@ -7423,7 +7501,7 @@ def _tar_push_telnet(host_port, vhost, vguest, excludes=None, debug=False,
         if not _write_archive_to(writer, vhost, excludes, os_name=os_name):
             log("Warning: the archive stream was incomplete; the guest may "
                 "be left waiting on its tar.")
-        if os_name == "reactos":
+        if os_name in NT_TELNET_OSES:
             # busybox tar does not exit at the end-of-archive blocks -- it
             # keeps reading until stdin EOF (verified live: files extracted
             # but the chained echo never ran). anyvmtd understands a
@@ -7483,9 +7561,10 @@ def _tar_pull_telnet(host_port, vhost, vguest, debug=False, os_name=None):
     extract the bytes that come back. Without BINARY mode the guest pty maps
     NL to CR-NL in output, which is not reversible -- the archive checksum
     catches it and the pull is reported failed rather than guessed at.
-    reactos is the pty-less exception: anyvmtd moves the child's output
-    through plain pipes and escapes outbound IAC itself, and cmd.exe does
-    not echo commands read from a pipe, so nothing is skipped or warned."""
+    reactos/libernt is the pty-less exception: anyvmtd moves the child's
+    output through plain pipes and escapes outbound IAC itself, and cmd.exe
+    does not echo commands read from a pipe, so nothing is skipped or
+    warned."""
     IAC, WILL, DO = 255, 251, 253
     try:
         sock = socket.create_connection(("127.0.0.1", int(host_port)), 10)
@@ -7511,10 +7590,10 @@ def _tar_pull_telnet(host_port, vhost, vguest, debug=False, os_name=None):
             if not data:
                 break
             _telnet_eat_iac(sock, data, pre, binary=binary)
-        if not binary['in'] and os_name != "reactos":
+        if not binary['in'] and os_name not in NT_TELNET_OSES:
             log("Warning: the guest telnetd did not acknowledge BINARY mode; "
                 "the pulled tar stream may be corrupted by pty NL mapping.")
-        if os_name == "reactos":
+        if os_name in NT_TELNET_OSES:
             cmd = 'cd /d "{0}" && C:\\anyvm\\tar.exe -cf - .'.format(vguest)
             skip_echo = False
         elif os_name == "riscos":
@@ -7526,7 +7605,8 @@ def _tar_pull_telnet(host_port, vhost, vguest, debug=False, os_name=None):
         elif os_name == "redox":
             # Same command as the plan9 arm below, but skip_echo=False: the
             # far side is redox-builder's anyvmd, which parses the line and
-            # streams the archive itself, exactly like riscos and reactos.
+            # streams the archive itself, exactly like riscos and
+            # reactos/libernt.
             # Only plan9 needs the skip -- there a real rc runs on a pty and
             # echoes the command line back before the archive starts.
             #
@@ -7634,7 +7714,7 @@ def _tar_pull_tcp(host_port, vhost, vguest):
 def split_vpath(vpath_str):
     """Split a -v host:guest mapping into (vhost, vguest). A plain
     rsplit(':', 1) breaks when the GUEST side is a Windows-style path
-    (reactos): in "/tmp/x:C:\\work" the last colon is the guest drive
+    (reactos, libernt): in "/tmp/x:C:\\work" the last colon is the guest drive
     colon. Detect the trailing ":<letter>:<path>" shape and reassemble.
     Raises ValueError on a malformed mapping."""
     if ':' not in vpath_str:
@@ -8412,10 +8492,10 @@ def main():
     # tree back" until this mode. Exits before any image resolution or
     # download -- the VM is somebody else's.
     if config['attach']:
-        if config['os'] not in ("plan9", "reactos", "riscos", "redox"):
+        if config['os'] not in ("plan9", "riscos", "redox") + NT_TELNET_OSES:
             fatal("--attach only supports the telnet-transport guests "
-                  "(plan9, reactos, riscos, redox); for ssh guests use "
-                  "'ssh <vm-name>' directly.")
+                  "(plan9, reactos, libernt, riscos, redox); for ssh guests "
+                  "use 'ssh <vm-name>' directly.")
         if not config['sshport']:
             fatal("--attach requires --ssh-port <port> (the control port "
                   "the running VM was started with).")
@@ -8544,6 +8624,9 @@ def main():
     # still wins, so a future 64-bit ReactOS needs no change here. Nothing
     # else is lost: the accel chain treats i386 as x86, so an i386 guest still
     # gets KVM/WHPX on an x86_64 host, exactly as `--arch i386` does today.
+    # LiberNT, the ReactOS fork, is deliberately NOT in this branch: it is
+    # published for x86_64 (libernt-<rel>.qcow2.zst, no arch suffix), which
+    # is what the host-arch default above already looks for.
     if config['os'] == "reactos" and not arch_specified:
         config['arch'] = "i386"
         debuglog(config['debug'], "reactos: defaulting arch to i386 (only arch published)")
@@ -8657,11 +8740,14 @@ def main():
     # NFSv4.1 client's daemon service (`pnfs`) hangs in START_PENDING --
     # see reactos-builder's conf for the full survey. Defaulting to the
     # ssh-based rsync would make every `-v` run fail with a confusing ssh
-    # error, so default to tar.
-    if config['os'] == "reactos" and not sync_user_specified:
+    # error, so default to tar. libernt: same channel (its own anyvmtd copy,
+    # a 64-bit busybox-w32 at C:\anyvm\tar.exe) and libernt-builder offers
+    # tar only (VM_SYNC_METHODS=tar), so it gets the same default.
+    if config['os'] in NT_TELNET_OSES and not sync_user_specified:
         config['sync'] = "tar"
         debuglog(config['debug'],
-                 "reactos: defaulting sync mode to tar (override with --sync)")
+                 "{}: defaulting sync mode to tar (override with --sync)".format(
+                     config['os']))
 
     # redox: same reasoning, different missing pieces. Redox 0.9.0 ships no
     # sshd and no ssh client (out: rsync/sshfs/scp), no 9P and no NFS client,
@@ -8683,13 +8769,17 @@ def main():
             config['vga'] = "std"
         elif config['os'] == "blissos":
             config['vga'] = "std"
-        elif config['os'] == "reactos":
+        elif config['os'] in NT_TELNET_OSES:
             # ReactOS has no virtio-gpu driver; it drives QEMU's std VGA
             # through its VBE/Bochs miniport, which is what reactos-builder
-            # builds and verifies on (conf VM_VGA=std). NOTE: the guest
-            # profile's "vga" field is never consulted by this file -- this
-            # chain is the only source -- so an OS missing from it silently
-            # gets virtio no matter what its builder recorded.
+            # builds and verifies on (conf VM_VGA=std). LiberNT has no
+            # virtio-gpu driver either, and libernt-builder builds on
+            # VM_VGA=std too (aarch64 swaps this for ramfb where its QEMU
+            # arguments are built -- the arch is not final yet here, a
+            # missing aarch64 image can still fall back to x86_64). NOTE:
+            # the guest profile's "vga" field is never consulted by this
+            # file -- this chain is the only source -- so an OS missing from
+            # it silently gets virtio no matter what its builder recorded.
             config['vga'] = "std"
         elif config['os'] == "redox":
             # Redox has no virtio-gpu driver: vesad draws on the framebuffer
@@ -8955,20 +9045,34 @@ def main():
                             parts = filename.split('-')
                             if len(parts) > 1:
                                 ver = parts[1]
-                                if config['os'] == "openeuler":
+                                if config['os'] in ("openeuler", "libernt"):
                                     # openEuler release names carry hyphens
-                                    # (22.03-LTS-SP4, 24.03-LTS-SP4): taking
+                                    # (22.03-LTS-SP4, 24.03-LTS-SP4), and so
+                                    # do LiberNT's (nt10.0-043-2555): taking
                                     # only the second token would truncate to
-                                    # "24.03" and resolve to a nonexistent
-                                    # image. Use the full remainder after the
-                                    # os prefix, minus a trailing arch token.
+                                    # "24.03" / "nt10.0" and resolve to a
+                                    # nonexistent image. Use the full
+                                    # remainder after the os prefix, minus a
+                                    # trailing arch token.
                                     # Other OSes keep the second-token rule:
                                     # it is what excludes desktop variants
                                     # (freebsd-15.1-xfce) from auto-select.
                                     rest = filename.split('-', 1)[1]
+                                    asset_arch = ""
                                     for _a in ("aarch64", "loongarch64",
                                                "riscv64", "s390x", "ppc64le"):
-                                        rest = removesuffix(rest, "-" + _a)
+                                        if rest.endswith("-" + _a):
+                                            asset_arch = _a
+                                            rest = removesuffix(rest, "-" + _a)
+                                    # The filter above passes EVERY asset
+                                    # for x86_64 (arch ""), so an arch-only
+                                    # release (say an aarch64 build with no
+                                    # x86_64 image) would otherwise rank
+                                    # here and resolve to an x86_64 image
+                                    # that does not exist. Rank only this
+                                    # arch's own assets.
+                                    if (asset_arch or "x86_64") != (arch or "x86_64"):
+                                        continue
                                     ver = rest
                                 debuglog(config['debug'], "Candidate release found: {} from asset {}".format(ver, filename))
                                 if p_at and p_at > r.get('published_at', ''):
@@ -9364,14 +9468,16 @@ def main():
                 debuglog(config['debug'], "No guest profile at {} (release predates it); using built-in launch logic".format(profile_url))
 
     # Remote-exec transport: profile "transport" key wins; otherwise plan9,
-    # reactos, riscos and redox always mean telnet -- 9front has no sshd, and
-    # none of ReactOS, RISC OS or Redox ships a remote-access server of any
-    # kind, so their images carry a baked agent instead. Everything else = ssh.
+    # reactos, libernt, riscos and redox always mean telnet -- 9front has no
+    # sshd, and none of ReactOS, RISC OS or Redox ships a remote-access server
+    # of any kind, so their images carry a baked agent instead. LiberNT does
+    # ship a telnetd, but it asks for a login, so libernt-builder bakes the
+    # same no-login anyvmtd as ReactOS. Everything else = ssh.
     # The per-OS fallback matters for a local --qcow2 file, which has no
     # profile sidecar to read.
     if guest_profile and guest_profile.get('transport'):
         config['transport'] = guest_profile['transport']
-    elif config['os'] in ("plan9", "reactos", "riscos", "redox"):
+    elif config['os'] in ("plan9", "riscos", "redox") + NT_TELNET_OSES:
         config['transport'] = "telnet"
 
     # An ssh-transport guest cannot be reached without its private key, so a
@@ -9704,13 +9810,16 @@ def main():
         # "--vnc off" is still honored (no console UI at all).
         auto_reason = "microvm machine (no video device; a VNC display hangs it)"
     elif not vnc_val and not is_vnc_console:
-        if config['os'] == "reactos":
+        if config['os'] in NT_TELNET_OSES:
             # ReactOS is a desktop-only guest: the GUI is the whole point, and
             # its COM1 carries kernel debug only -- there is no serial shell to
             # fall back to, so a console-mode web UI shows the user nothing.
-            # Pin graphical VNC here so no generic rule below can take it away.
+            # LiberNT, its fork, is the same: freeldr/kernel debug on COM1 and
+            # nothing else. Pin graphical VNC here so no generic rule below can
+            # take it away.
             debuglog(config['debug'],
-                     "reactos: keeping graphical VNC (COM1 has no shell, only kernel debug)")
+                     "{}: keeping graphical VNC (COM1 has no shell, only kernel debug)".format(
+                         config['os']))
         elif config['os'] == "riscos":
             # Same trap as reactos, one step worse. RISC OS is a desktop system
             # -- the Wimp desktop on the BCM2835 framebuffer is the display --
@@ -9937,6 +10046,35 @@ def main():
                 os.path.basename(qemu_bin), accel))
             accel = "tcg"
 
+    # LiberNT x86_64 under a KVM that is itself a guest of Hyper-V on an AMD
+    # CPU (WSL2, Linux VMs on Hyper-V / Azure) -- fall back to TCG. This
+    # runs after the capability check above, so a QEMU without KVM has
+    # already fallen back and gets no contradictory message here.
+    #
+    # Hyper-V's nested AMD-V now and then completes a guest MOV to CR8 that
+    # KVM asked to intercept without delivering the #VMEXIT; it does leave
+    # the new value in V_TPR. KVM's sync_cr8_to_lapic() does not read V_TPR
+    # while CR8 writes are intercepted, and sync_lapic_to_cr8() writes its
+    # stale TPR back on the next VMRUN, so the guest's IRQL silently
+    # reverts. An NT kernel keeps its IRQL in CR8, and LiberNT ships Debug
+    # builds only, whose IRQL asserts bug-check about 30 s into every boot
+    # (STOP 0x1E / 0x7E, code 0x80000003). Measured 2026-11-28 on a Ryzen
+    # AI MAX+ 395 under WSL2 (kernel 6.18.58.1): an ftrace of that KVM
+    # counted 39 lost intercepts in one boot, and a kvm_amd that reads V_TPR
+    # at every exit boots the guest while the same build without that
+    # change crashes. None of the QEMU options tried avoided it (CPU models,
+    # Hyper-V enlightenments, kvm=off, irqchip, vCPU count and BIOS/UEFI all
+    # failed the same way) and anyvm cannot change the host kernel. Azure-
+    # hosted CI runners match this check too; the crash there is inferred
+    # from the same hypervisor, not measured. Under TCG the guest boots in
+    # under a minute here, well inside the default window. Intel hosts, and
+    # AMD hosts that are bare metal or nested on another hypervisor, keep
+    # KVM; so does an explicit --cpu-type (see libernt_hyperv_amd_accel()).
+    accel, _libernt_accel_msg = libernt_hyperv_amd_accel(
+        accel, config['os'], config['arch'], config['cputype'])
+    if _libernt_accel_msg:
+        log(_libernt_accel_msg)
+
     # CPU optimization for TCG
     if not cpu_specified and accel == "tcg":
         try:
@@ -9958,6 +10096,32 @@ def main():
         except (ValueError, TypeError):
             pass
 
+    # LiberNT x86_64 must never get more than 3072 MB. Its HAL bug-checks in
+    # HalAllocateAdapterChannel (NULL spinlock on the map-register path) as
+    # soon as a 32-bit DMA device -- its e1000 or UHCI driver -- is handed a
+    # buffer above 4 GB, and on the `pc` machine RAM starts spilling above
+    # that line at 3.5 GB. Measured by libernt-builder: 2048 and 3072 MB
+    # boot, 3584 and 4096 MB bug-check every time -- so the 4096 MB default
+    # above would never boot. The builder records the same cap as mem_cap_mb
+    # in the profile, which the block below applies; this is the hard
+    # fallback for a local --qcow2 and for a profile this anyvm.py cannot
+    # read. Like the sparc64/hurd caps it clamps an explicit --mem too (3072
+    # is the largest size verified to boot), but says so out loud: it sits
+    # ABOVE the profile caps only so that config['mem'] is still the user's
+    # own number here.
+    # Caps only ever lower, so the order changes nothing else.
+    if config['os'] == "libernt" and config['arch'] in ("", "x86_64"):
+        libernt_mem_cap = 3072
+        libernt_mem_mb = parse_mem_mb(config['mem'])
+        if mem_user_specified and (libernt_mem_mb is None
+                                   or libernt_mem_mb > libernt_mem_cap):
+            log("LiberNT: --mem {} is above its {} MB limit (its HAL "
+                "bug-checks once a DMA buffer lands above 4 GB); using {} MB."
+                .format(config['mem'], libernt_mem_cap, libernt_mem_cap))
+        apply_guest_limits(config, mem_cap_mb=libernt_mem_cap,
+                           reason="LiberNT x86_64 (HAL DMA bug above 4 GB)",
+                           debug=config['debug'])
+
     # Hard limits declared by the image's OWN builder. base-builder/build.py
     # writes cpu_cap/mem_cap_mb into <image>.profile.json for guests that do
     # not boot above a given size -- and until now nothing here read either
@@ -9968,7 +10132,8 @@ def main():
     # guest that boots on the builder and not here.
     #
     # This changes no published image today -- build.py sets the fields only
-    # for sparc64 and hurd, with exactly the values the branches below use --
+    # for sparc64, hurd and libernt x86_64, with exactly the values the
+    # built-in branches (above for libernt, below for the rest) use --
     # which is the point: it makes the contract live before anything depends
     # on it. The branches below STAY, because guest_profile is None for every
     # release that predates the profile asset and for any profile this
@@ -10080,6 +10245,18 @@ def main():
         # VM_DISK=ide) and the published profile says so; this fallback is
         # what saves the profile-less --qcow2 path.
         disk_if = "ide"
+    elif config['os'] == "libernt" and config['arch'] == "aarch64":
+        # LiberNT arm64 has no virtio-blk driver (on virtio-blk its kernel
+        # bug-checks in IopMarkBootPartition) but ships stornvme.sys, and
+        # libernt-builder builds the arm64 image on NVMe (conf VM_DISK=nvme).
+        disk_if = "nvme"
+    elif config['os'] == "libernt":
+        # LiberNT, the ReactOS fork, has no virtio-blk driver either, but it
+        # ships storahci.sys, and libernt-builder builds on AHCI (conf
+        # VM_DISK=sata: ich9-ahci + ide-hd on the pc machine), not on IDE.
+        # The published profile says so; this fallback is for the
+        # profile-less --qcow2 path, same as reactos above.
+        disk_if = "sata"
     elif config['os'] == "dragonflybsd":
         disk_if = "ide"
     elif config['os'] == "ghostbsd":
@@ -10210,10 +10387,21 @@ def main():
         # carries a PIIX IDE controller, so the AHCI disk enumerates as
         # c2t0d0 in the guest -- the device name the installed system expects.
         # No bootindex in BIOS mode so we don't confuse illumos GRUB.
+        # libernt uses this path too (libernt-builder conf VM_DISK=sata).
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if=none,id=disk0,discard=unmap,detect-zeroes=unmap".format(qcow_name),
             "-device", "ich9-ahci,id=ahci0",
             "-device", "ide-hd,bus=ahci0.0,drive=disk0"
+        ])
+    elif disk_if == "nvme":
+        # NVMe (libernt aarch64, conf VM_DISK=nvme). QEMU has no if=nvme
+        # shortcut, so it is always -drive + -device; the nvme device
+        # requires a serial. Same serial and options as build.py's aarch64
+        # branch, so the guest sees the very disk it was built on.
+        args_qemu.extend([
+            "-drive", "file={},format=qcow2,if=none,id=disk0,discard=unmap,detect-zeroes=unmap".format(qcow_name),
+            "-device", "nvme,drive=disk0,serial=anyvm-disk0{}".format(
+                ",bootindex=0" if needs_bootindex_disk else "")
         ])
     elif disk_if == "virtio" and needs_bootindex_disk:
         args_qemu.extend([
@@ -10280,9 +10468,10 @@ def main():
         ])
 
     rtc_base = "utc"
-    # ReactOS is an NT reimplementation and follows the Windows convention of
-    # reading the CMOS clock as local time. Mirrors build.py's rtc_base.
-    if config['os'] in ["windows", "reactos", "haiku"]:
+    # ReactOS (and its fork LiberNT) is an NT reimplementation and follows the
+    # Windows convention of reading the CMOS clock as local time. Mirrors
+    # build.py's rtc_base.
+    if config['os'] in ["windows", "haiku"] or config['os'] in NT_TELNET_OSES:
         rtc_base = "localtime"
     rtc_opts = "base={},clock=host".format(rtc_base)
     # driftfix needs an mc146818-style RTC to slew. Everywhere else QEMU
@@ -10295,7 +10484,7 @@ def main():
     # Restricting it to the machines that implement it changes no behaviour
     # -- the rest were already ignoring it -- and drops the warning. The
     # per-OS exceptions below still override this, and must stay: reactos
-    # runs on x86_64, where driftfix is real and actively harmful.
+    # and libernt run on x86, where driftfix is real and actively harmful.
     if config['arch'] in ("", "x86_64", "amd64", "i386",
                           "powerpc64", "powerpc64le", "ppc64", "ppc64le"):
         rtc_opts += ",driftfix=slew"
@@ -10306,7 +10495,7 @@ def main():
         # boot of this guest ran without driftfix; do not add it back on the
         # strength of it "probably being a no-op".
         rtc_opts = "base={},clock=host".format(rtc_base)
-    if config['os'] == "reactos":
+    if config['os'] in NT_TELNET_OSES:
         # NO driftfix for ReactOS: it is the difference between booting and
         # not. HalpCalibrateStallExecution (hal/halx86/generic/systimer.S)
         # sizes every busy-wait by counting loop iterations between two RTC
@@ -10325,6 +10514,9 @@ def main():
         # Under KVM the guest keeps up, no ticks are replayed, and the factor
         # comes out ~3899 either way -- which is why this only ever showed up
         # on WHPX/TCG hosts.
+        # LiberNT is a ReactOS fork with the same HAL lineage, and every boot
+        # verified for it (TCG, WHPX) ran without driftfix -- keep it that
+        # way (mirrors libernt-builder's build.py).
         rtc_opts = "base={},clock=host".format(rtc_base)
     args_qemu.extend(["-rtc", rtc_opts])
 
@@ -10411,11 +10603,20 @@ def main():
             # ether0). The published profile already carries this; the
             # built-in default matters only for the profile-less --qcow2 path.
             net_card = "virtio-net-pci"
-        elif config['os'] == "reactos":
+        elif config['os'] == "libernt" and config['arch'] == "aarch64":
+            # LiberNT arm64 is built on virtio-net (conf VM_NIC=virtio,
+            # netkvm.sys). On e1000 it reaches the desktop with no network
+            # at all -- no tray icon, no DHCP, no telnet channel -- so the
+            # e1000 rule below must not reach it (anyvm.py oracle,
+            # 2026-11-28).
+            net_card = "virtio-net-pci"
+        elif config['os'] in NT_TELNET_OSES:
             # ReactOS ships netkvm, but reactos-builder builds and verifies on
             # e1000 (conf VM_NIC=e1000) -- the better-worn path, and the NIC
             # the installed guest already has bound with a DHCP lease on it.
-            # Same profile-less --qcow2 reasoning as plan9 above.
+            # libernt-builder likewise builds x86_64 on e1000 (conf
+            # VM_NIC=e1000). Same profile-less --qcow2 reasoning as plan9
+            # above.
             net_card = "e1000"
         elif config['os'] in ("ubuntu", "debian", "rockylinux", "almalinux"):
             # The ubuntu-builder image is built and validated on a virtio NIC
@@ -10658,7 +10859,15 @@ def main():
         vga_type = config['vga'] if config['vga'] else "virtio-gpu-pci"
         if vga_type in ["virtio", "virtio-gpu"]:
             vga_type = "virtio-gpu-pci"
-        
+        if config['os'] in NT_TELNET_OSES and not vga_user_specified:
+            # The virt machine has no std VGA (the NT default chosen above
+            # for x86), and LiberNT arm64 has no virtio-gpu driver: it draws
+            # on the UEFI GOP framebuffer, which QEMU provides as ramfb --
+            # what libernt-builder builds the arm64 image on (conf
+            # VM_VGA=ramfb). Decided here, not in the default chain, because
+            # only here is the arch final.
+            vga_type = "ramfb"
+
         # OpenBSD aarch64 < 7.4 has broken ACPI _PRT routing for legacy PCI
         # interrupts -- xhci/e1000 fail with "couldn't map interrupt", and the
         # modern virtio transport isn't fully wired up in vio(4) either. Force
@@ -11306,11 +11515,11 @@ def main():
                 "-append", guest_profile['kernel_append'],
                 "-global", "virtio-mmio.force-legacy=false",
             ])
-        # ReactOS has no virtio-balloon driver, and an unclaimed PCI device
-        # makes it raise a modal "New Hardware Wizard" over the desktop.
-        # Mirrors build.py's balloon gating. microvm has no PCI bus for the
-        # balloon at all.
-        if config['os'] != "reactos" and not microvm_kernel_file:
+        # ReactOS (and its fork LiberNT) has no virtio-balloon driver, and an
+        # unclaimed PCI device makes it raise a modal "New Hardware Wizard"
+        # over the desktop. Mirrors build.py's balloon gating. microvm has no
+        # PCI bus for the balloon at all.
+        if config['os'] not in NT_TELNET_OSES and not microvm_kernel_file:
             args_qemu.extend(["-device", "virtio-balloon-pci"])
         args_qemu.extend(["-vga", vga_type])
         if gl_render_node:
@@ -11526,12 +11735,13 @@ def main():
     # Skipped on sparc64: the sun4u machine has no free PCI slot for virtio-rng
     # (and NetBSD has no virtio bus there), so QEMU would abort at launch.
     # s390x has no PCI by default -- its rng is a CCW device.
-    # ReactOS has no virtio-rng driver either, and an unclaimed PCI device
-    # makes it raise a modal "New Hardware Wizard" over the desktop.
+    # ReactOS (and its fork LiberNT) has no virtio-rng driver either, and an
+    # unclaimed PCI device makes it raise a modal "New Hardware Wizard" over
+    # the desktop.
     # armv7 is raspi2b, which has no PCI bus at all -- a blunter version of
     # the sparc64 case: QEMU aborts at launch rather than merely confusing
     # the guest.
-    if (config['os'] not in ("solaris", "reactos")
+    if (config['os'] not in ("solaris",) + NT_TELNET_OSES
             and config['arch'] not in ("sparc64", "armv7")):
         if config['arch'] == "s390x":
             rng_dev = "virtio-rng-ccw"

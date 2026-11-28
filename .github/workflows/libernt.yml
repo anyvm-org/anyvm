@@ -1,0 +1,200 @@
+name: LiberNT
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - '*'
+    paths:
+      - '**.py'
+      - '.github/workflows/libernt.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# LiberNT is a ReactOS fork and is driven the same way: no sshd, so
+# libernt-builder bakes the same no-login Win32 telnet server (anyvmtd) and a
+# busybox-w32 tar into the image, and anyvm drives it over telnet with
+# --sync tar. Same verification as reactos.yml -- boot, telnet exec, tar
+# push, --attach exit status, pull, and a content-hash round trip -- for
+# both arches the builder publishes.
+jobs:
+  test:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=libernt]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+             ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["nt10.0-043-2555"]
+        arch: ["x86_64", "aarch64"]
+        runs: ["ubuntu-26.04"]
+    runs-on: ${{ matrix.runs }}
+    name: Test ${{ matrix.release }} ${{ matrix.arch }}
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      # The [testarch=] filter. A job-level `if` cannot read the matrix, so
+      # it is evaluated here per leg and every step checks it. Same rule as
+      # testrun.yml: the arch matches exactly, and amd64 / arm64 are
+      # accepted for x86_64 / aarch64.
+      LEG_SELECTED: >-
+        ${{ github.event_name != 'push'
+            || !contains(github.event.head_commit.message, '[testarch=')
+            || contains(github.event.head_commit.message, format('[testarch={0}]', matrix.arch))
+            || ( matrix.arch == 'x86_64'
+                 && contains(github.event.head_commit.message, '[testarch=amd64]') )
+            || ( matrix.arch == 'aarch64'
+                 && contains(github.event.head_commit.message, '[testarch=arm64]') ) }}
+    steps:
+    - uses: actions/checkout@v7
+      if: env.LEG_SELECTED == 'true'
+    - name: Install dependencies
+      if: env.LEG_SELECTED == 'true'
+      run: |
+        # Falls back to a refreshed apt index when the runner image's one
+        # is stale -- see the Linux install step in testrun.yml.
+        pkgs="zstd qemu-utils qemu-system-x86 qemu-system-arm qemu-efi-aarch64 ca-certificates"
+        sudo apt-get --no-install-recommends -y install $pkgs || {
+          sudo apt-get update -q
+          sudo apt-get --no-install-recommends -y install $pkgs
+        }
+        sudo chmod 666 /dev/kvm || true
+    - name: Show the host CPU
+      if: env.LEG_SELECTED == 'true'
+      run: |
+        # Which accelerator anyvm picks for the x86_64 leg depends on this:
+        # an AMD CPU under Hyper-V (VMBus devices present) gets TCG, see
+        # libernt_hyperv_amd_accel() in anyvm.py.
+        grep -m1 vendor_id /proc/cpuinfo || true
+        grep -m1 'model name' /proc/cpuinfo || true
+        echo "VMBus devices: $(ls /sys/bus/vmbus/devices 2>/dev/null | wc -l)"
+    - name: Boot LiberNT and verify telnet exec + tar sync
+      if: env.LEG_SELECTED == 'true'
+      shell: bash
+      run: |
+        set -e
+        mountdir=test
+        mkdir -p ${mountdir}
+        echo "anyvm" > ${mountdir}/justcheck.txt
+        for i in $(seq 1 500); do
+          head -c 2048 /dev/urandom | base64 > ${mountdir}/f$i.txt
+        done
+        head -c 1000000 /dev/urandom > ${mountdir}/blob.bin
+        ( cd ${mountdir} && find . -type f | sort | xargs md5sum ) > /tmp/manifest.before
+        echo "payload: $(find ${mountdir} -type f | wc -l) files, $(du -sk ${mountdir} | cut -f1) KB"
+        mkdir -p ../test_output
+        # Output goes to a file, not through a pipe: with -d anyvm leaves
+        # QEMU and its VNC proxy running, and a pipe they inherit would
+        # never reach EOF.
+        if ! python anyvm.py --debug --data-dir ../test_output --os libernt \
+          --release "${{ matrix.release }}" --arch "${{ matrix.arch }}" \
+          --ssh-port 10023 -d --boot-timeout-sec 1500 \
+          --sync tar -v "${mountdir}:C:\work" > ../test_output/boot.log 2>&1; then
+          cat ../test_output/boot.log
+          echo "FAIL: anyvm boot"
+          exit 1
+        fi
+        cat ../test_output/boot.log
+        # On an AMD runner under Hyper-V (VMBus present), the x86_64 guest
+        # must have been moved off KVM: KVM nested on Hyper-V's AMD-V loses
+        # guest CR8 writes and LiberNT's Debug kernel bug-checks.
+        if [ "${{ matrix.arch }}" = "x86_64" ] && grep -q AuthenticAMD /proc/cpuinfo \
+           && [ -n "$(ls /sys/bus/vmbus/devices 2>/dev/null)" ]; then
+          grep -q "Hyper-V guest (WSL2 / Azure): using TCG" ../test_output/boot.log || {
+            echo "FAIL: AMD Hyper-V runner, but anyvm did not fall back to TCG"
+            exit 1
+          }
+          echo "AMD Hyper-V runner: TCG fallback confirmed"
+        fi
+        echo "===============verify telnet exec + tar-synced marker"
+        python3 - <<'PY'
+        import socket, sys, time
+        def telnet_exec(port, cmds, settle=4.0):
+            IAC=255; SE=240; SB=250; WILL,WONT,DO,DONT=251,252,253,254
+            out=bytearray()
+            s=socket.create_connection(("127.0.0.1",port),15)
+            def eat(data):
+                i=0;n=len(data)
+                while i<n:
+                    b=data[i]
+                    if b!=IAC: out.append(b); i+=1; continue
+                    if i+1>=n: break
+                    c=data[i+1]
+                    if c in (DO,DONT,WILL,WONT) and i+2<n:
+                        o=data[i+2]
+                        if c==DO: s.sendall(bytes([IAC,WONT,o]))
+                        elif c==WILL: s.sendall(bytes([IAC,DONT,o]))
+                        i+=3
+                    elif c==SB:
+                        j=i+2
+                        while j+1<n and not (data[j]==IAC and data[j+1]==SE): j+=1
+                        i=j+2
+                    else: i+=2
+            def rd(sec):
+                end=time.time()+sec; s.settimeout(0.5)
+                while time.time()<end:
+                    try: d=s.recv(4096)
+                    except socket.timeout: continue
+                    if not d: return
+                    eat(d)
+            rd(min(settle,2))
+            for c in cmds:
+                s.sendall(c.encode()+b"\r\n"); rd(settle)
+            s.close(); return out.decode("utf-8","replace")
+        # The far side is cmd.exe: "^" escapes the next character, so the
+        # command line echoed back reads EXEC^-OK while its OUTPUT is the
+        # bare marker -- the assert cannot pass on the echo alone.
+        txt=""
+        for _ in range(40):
+            try:
+                txt=telnet_exec(10023, ["echo EXEC^-OK", "dir C:\\work"])
+                if "EXEC-OK" in txt: break
+            except OSError: time.sleep(5)
+        print(txt)
+        assert "EXEC-OK" in txt, "telnet exec failed"
+        assert "justcheck.txt" in txt, "tar-synced file not visible in guest"
+        print("libernt verify OK: telnet exec + tar sync")
+        PY
+    - name: Verify --attach exec status + pull
+      if: env.LEG_SELECTED == 'true'
+      shell: bash
+      run: |
+        set -e
+        # Succeeding guest command -> anyvm exits 0 (set -e enforces it).
+        python anyvm.py --debug --os libernt --attach --ssh-port 10023 --exec-timeout-sec 120 -- "ver"
+        # Failing guest command -> anyvm must exit nonzero. `type` on a
+        # missing file, as in reactos.yml: ReactOS's cmd, which LiberNT
+        # inherits, sets errorlevel 1 for it but not for a failed `dir`.
+        if python anyvm.py --debug --os libernt --attach --ssh-port 10023 --exec-timeout-sec 120 -- "type C:\no\such\file.txt"; then
+          echo "FAIL: failing guest command reported success"; exit 1
+        fi
+        # Pull: a file created in the guest must reach the host tree.
+        python anyvm.py --debug --os libernt --attach --ssh-port 10023 --exec-timeout-sec 120 -- "echo pulled> C:\work\fromguest.txt"
+        python anyvm.py --debug --os libernt --attach --ssh-port 10023 --exec-timeout-sec 120 --pull-files -v "test:C:\work"
+        grep -q pulled test/fromguest.txt
+        echo "libernt --attach exec status + pull OK"
+    - name: Verify the real payload survived the round trip
+      if: env.LEG_SELECTED == 'true'
+      shell: bash
+      run: |
+        set -e
+        # Content hashes as a set: the step above adds a file inside the
+        # guest, so the returned tree is a superset. Every hash that went in
+        # must still be present -- that is what catches a truncated or
+        # misaligned tar stream.
+        ( cd test && find . -type f | sort | xargs md5sum )           | awk '{print $1}' | sort > /tmp/after.hashes
+        awk '{print $1}' /tmp/manifest.before | sort > /tmp/before.hashes
+        missing="$(comm -23 /tmp/before.hashes /tmp/after.hashes | wc -l)"
+        echo "sent $(wc -l < /tmp/before.hashes) files, $missing did not come back intact"
+        if [ "$missing" != "0" ]; then
+          echo "FAIL: $missing of the pushed files are missing or corrupted after the round trip"
+          exit 1
+        fi
+        echo "round trip OK"

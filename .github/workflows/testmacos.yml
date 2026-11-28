@@ -288,3 +288,106 @@ jobs:
         assert "justcheck.txt" in txt, "tar-synced file not visible in guest"
         print("reactos verify OK: telnet exec + tar sync")
         PY
+
+
+  # LiberNT, the ReactOS fork, rides the same anyvmtd telnet channel and
+  # --sync tar as reactos above. Both of its arches: x86_64 runs under TCG
+  # on the arm64 runner, aarch64 under HVF.
+  libernt:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=libernt]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=mac') )
+             ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ["x86_64", "aarch64"]
+    runs-on: macos-latest
+    name: Test libernt tar ${{ matrix.arch }}
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      # The [testarch=] filter, per leg (a job-level `if` cannot read the
+      # matrix); same rule as testrun.yml, amd64 / arm64 accepted.
+      LEG_SELECTED: >-
+        ${{ github.event_name != 'push'
+            || !contains(github.event.head_commit.message, '[testarch=')
+            || contains(github.event.head_commit.message, format('[testarch={0}]', matrix.arch))
+            || ( matrix.arch == 'x86_64'
+                 && contains(github.event.head_commit.message, '[testarch=amd64]') )
+            || ( matrix.arch == 'aarch64'
+                 && contains(github.event.head_commit.message, '[testarch=arm64]') ) }}
+    steps:
+    - uses: actions/checkout@v7
+      if: env.LEG_SELECTED == 'true'
+    - name: Install dependencies
+      if: env.LEG_SELECTED == 'true'
+      run: |
+        brew untap aws/tap 2>/dev/null || true
+        brew install qemu
+    - name: Boot LiberNT and verify telnet exec + tar sync
+      if: env.LEG_SELECTED == 'true'
+      shell: bash
+      run: |
+        set -e
+        mountdir=test
+        mkdir -p ${mountdir}
+        echo "anyvm" > ${mountdir}/justcheck.txt
+        mkdir -p ../test_output
+        python3 anyvm.py --debug --data-dir ../test_output --os libernt \
+          --arch "${{ matrix.arch }}" --ssh-port 10023 -d --boot-timeout-sec 1500 \
+          --sync tar -v "${mountdir}:C:\work"
+        echo "===============verify telnet exec + tar-synced marker"
+        python3 - <<'PY'
+        import socket, sys, time
+        def telnet_exec(port, cmds, settle=4.0):
+            IAC=255; SE=240; SB=250; WILL,WONT,DO,DONT=251,252,253,254
+            out=bytearray()
+            s=socket.create_connection(("127.0.0.1",port),15)
+            def eat(data):
+                i=0;n=len(data)
+                while i<n:
+                    b=data[i]
+                    if b!=IAC: out.append(b); i+=1; continue
+                    if i+1>=n: break
+                    c=data[i+1]
+                    if c in (DO,DONT,WILL,WONT) and i+2<n:
+                        o=data[i+2]
+                        if c==DO: s.sendall(bytes([IAC,WONT,o]))
+                        elif c==WILL: s.sendall(bytes([IAC,DONT,o]))
+                        i+=3
+                    elif c==SB:
+                        j=i+2
+                        while j+1<n and not (data[j]==IAC and data[j+1]==SE): j+=1
+                        i=j+2
+                    else: i+=2
+            def rd(sec):
+                end=time.time()+sec; s.settimeout(0.5)
+                while time.time()<end:
+                    try: d=s.recv(4096)
+                    except socket.timeout: continue
+                    if not d: return
+                    eat(d)
+            rd(min(settle,2))
+            for c in cmds:
+                s.sendall(c.encode()+b"\r\n"); rd(settle)
+            s.close(); return out.decode("utf-8","replace")
+        # cmd.exe on the far side: "^" escapes the next character, so only
+        # the command's OUTPUT carries the bare marker.
+        txt=""
+        # The x86_64 leg is TCG on the arm64 runner; retry longer than on
+        # Linux.
+        for _ in range(60):
+            try:
+                txt=telnet_exec(10023, ["echo EXEC^-OK", "dir C:\\work"])
+                if "EXEC-OK" in txt: break
+            except OSError: time.sleep(5)
+        print(txt)
+        assert "EXEC-OK" in txt, "telnet exec failed"
+        assert "justcheck.txt" in txt, "tar-synced file not visible in guest"
+        print("libernt verify OK: telnet exec + tar sync")
+        PY

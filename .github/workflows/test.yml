@@ -503,6 +503,116 @@ jobs:
         print("reactos verify OK: telnet exec + tar sync")
         PY
 
+  # LiberNT, the ReactOS fork, is driven exactly like ReactOS (its own copy
+  # of anyvmtd, --sync tar), so it cannot reuse testrun.yml either. No
+  # --release and no --arch on purpose: this leg proves that a bare
+  # `--os libernt` resolves the hyphenated release name (nt10.0-043-2555)
+  # to the x86_64 image. libernt.yml pins both and covers aarch64.
+  libernt:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=libernt]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+            && ( !contains(github.event.head_commit.message, '[testarch=')
+                 || contains(github.event.head_commit.message, '[testarch=x86_64]')
+                 || contains(github.event.head_commit.message, '[testarch=amd64]') )
+             ) }}
+    runs-on: ubuntu-26.04
+    name: Test libernt tar
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install dependencies
+      run: |
+        pkgs="zstd qemu-utils qemu-system-x86 ca-certificates"
+        sudo apt-get --no-install-recommends -y install $pkgs || {
+          sudo apt-get update -q
+          sudo apt-get --no-install-recommends -y install $pkgs
+        }
+        sudo chmod 666 /dev/kvm || true
+        grep -m1 vendor_id /proc/cpuinfo || true
+        echo "VMBus devices: $(ls /sys/bus/vmbus/devices 2>/dev/null | wc -l)"
+    - name: Boot LiberNT and verify telnet exec + tar sync
+      shell: bash
+      run: |
+        set -e
+        mountdir=test
+        mkdir -p ${mountdir}
+        echo "anyvm" > ${mountdir}/justcheck.txt
+        mkdir -p ../test_output
+        # To a file, not a pipe: with -d, QEMU and the VNC proxy keep running
+        # and would hold a pipe open forever.
+        if ! python anyvm.py --debug --data-dir ../test_output --os libernt \
+          --ssh-port 10023 -d --boot-timeout-sec 1500 \
+          --sync tar -v "${mountdir}:C:\work" > ../test_output/boot.log 2>&1; then
+          cat ../test_output/boot.log
+          echo "FAIL: anyvm boot"
+          exit 1
+        fi
+        cat ../test_output/boot.log
+        # AMD runner under Hyper-V: anyvm must have moved the guest off KVM
+        # (see libernt_hyperv_amd_accel() in anyvm.py).
+        if grep -q AuthenticAMD /proc/cpuinfo && [ -n "$(ls /sys/bus/vmbus/devices 2>/dev/null)" ]; then
+          grep -q "Hyper-V guest (WSL2 / Azure): using TCG" ../test_output/boot.log || {
+            echo "FAIL: AMD Hyper-V runner, but anyvm did not fall back to TCG"
+            exit 1
+          }
+          echo "AMD Hyper-V runner: TCG fallback confirmed"
+        fi
+        echo "===============verify telnet exec + tar-synced marker"
+        python3 - <<'PY'
+        import socket, sys, time
+        def telnet_exec(port, cmds, settle=4.0):
+            IAC=255; SE=240; SB=250; WILL,WONT,DO,DONT=251,252,253,254
+            out=bytearray()
+            s=socket.create_connection(("127.0.0.1",port),15)
+            def eat(data):
+                i=0;n=len(data)
+                while i<n:
+                    b=data[i]
+                    if b!=IAC: out.append(b); i+=1; continue
+                    if i+1>=n: break
+                    c=data[i+1]
+                    if c in (DO,DONT,WILL,WONT) and i+2<n:
+                        o=data[i+2]
+                        if c==DO: s.sendall(bytes([IAC,WONT,o]))
+                        elif c==WILL: s.sendall(bytes([IAC,DONT,o]))
+                        i+=3
+                    elif c==SB:
+                        j=i+2
+                        while j+1<n and not (data[j]==IAC and data[j+1]==SE): j+=1
+                        i=j+2
+                    else: i+=2
+            def rd(sec):
+                end=time.time()+sec; s.settimeout(0.5)
+                while time.time()<end:
+                    try: d=s.recv(4096)
+                    except socket.timeout: continue
+                    if not d: return
+                    eat(d)
+            rd(min(settle,2))
+            for c in cmds:
+                s.sendall(c.encode()+b"\r\n"); rd(settle)
+            s.close(); return out.decode("utf-8","replace")
+        # cmd.exe on the far side: "^" escapes the next character, so only
+        # the command's OUTPUT carries the bare marker.
+        txt=""
+        for _ in range(40):
+            try:
+                txt=telnet_exec(10023, ["echo EXEC^-OK", "dir C:\\work"])
+                if "EXEC-OK" in txt: break
+            except OSError: time.sleep(5)
+        print(txt)
+        assert "EXEC-OK" in txt, "telnet exec failed"
+        assert "justcheck.txt" in txt, "tar-synced file not visible in guest"
+        print("libernt verify OK: telnet exec + tar sync")
+        PY
+
   # RISC OS is the third guest with no remote-access server of its own, so
   # riscos-builder bakes in an agent and anyvm drives it over telnet -- same
   # standalone verification as riscos.yml, on the Linux host. Two things
