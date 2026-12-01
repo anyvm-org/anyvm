@@ -7797,6 +7797,238 @@ def cmp_version(a, b):
         return -1
     return 0
 
+def find_latest_release(data, arch, os_name, debug=False):
+    """Pick the default release (no --release given) from a builder's
+    release list. data is shaped like the GitHub API answer: a list of
+    releases, each with 'published_at' and 'assets'
+    ([{'browser_download_url': ...}]). The candidate version is read from
+    every image asset name, <os>-<release>[-<arch>].qcow2.zst/.xz, and the
+    newest one wins. Returns (release, published_at), both "" when no image
+    asset matches."""
+    p_at = ""
+    found_v = ""
+    for r in data:
+        for asset in r.get('assets', []):
+            u = asset.get('browser_download_url', '')
+            if u.endswith("qcow2.zst") or u.endswith("qcow2.xz"):
+                if arch and arch != "x86_64" and arch not in u:
+                    continue
+                filename=u.split('/')[-1]
+                filename= removesuffix(filename, ".qcow2.zst")
+                filename= removesuffix(filename, ".qcow2.xz")
+                parts = filename.split('-')
+                if len(parts) > 1:
+                    ver = parts[1]
+                    if os_name in ("openeuler", "libernt"):
+                        # openEuler release names carry hyphens
+                        # (22.03-LTS-SP4, 24.03-LTS-SP4), and so
+                        # do LiberNT's (nt10.0-043-2555): taking
+                        # only the second token would truncate to
+                        # "24.03" / "nt10.0" and resolve to a
+                        # nonexistent image. Use the full
+                        # remainder after the os prefix, minus a
+                        # trailing arch token.
+                        # Other OSes keep the second-token rule:
+                        # it is what excludes desktop variants
+                        # (freebsd-15.1-xfce) from auto-select.
+                        rest = filename.split('-', 1)[1]
+                        asset_arch = ""
+                        for _a in ("aarch64", "loongarch64",
+                                   "riscv64", "s390x", "ppc64le"):
+                            if rest.endswith("-" + _a):
+                                asset_arch = _a
+                                rest = removesuffix(rest, "-" + _a)
+                        # The filter above passes EVERY asset
+                        # for x86_64 (arch ""), so an arch-only
+                        # release (say an aarch64 build with no
+                        # x86_64 image) would otherwise rank
+                        # here and resolve to an x86_64 image
+                        # that does not exist. Rank only this
+                        # arch's own assets.
+                        if (asset_arch or "x86_64") != (arch or "x86_64"):
+                            continue
+                        ver = rest
+                    debuglog(debug, "Candidate release found: {} from asset {}".format(ver, filename))
+                    if p_at and p_at > r.get('published_at', ''):
+                        continue
+                    # "Nothing picked yet" is found_v, not p_at: a release
+                    # with no published_at (the one release_index_to_releases
+                    # builds) leaves p_at empty, and testing p_at made every
+                    # candidate replace the last, so the LAST asset won
+                    # instead of the newest version.
+                    if not found_v or cmp_version(ver, found_v) > 0:
+                        p_at = r.get('published_at', '')
+                        found_v = ver
+    return found_v, p_at
+
+RELEASE_INDEX_NAME = "releases.json"
+
+# What an index tag may contain. The picked release ends up in local file
+# names and URLs; a release asset name (the old source of release names)
+# cannot hold "/", but a JSON string can, so a tampered index carrying
+# "../" or "a/b" is refused outright. The length cap keeps every digit run
+# far below int()'s 4300-digit conversion limit that cmp_version() would
+# otherwise hit (real tags are under 40 characters).
+RELEASE_INDEX_TAG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+# Real indexes are a few KB (the largest, freebsd-builder's, ~11 KB).
+RELEASE_INDEX_MAX_BYTES = 1 << 20
+
+def fetch_release_index_text(url, debug=False, attempts=3, timeout=20):
+    """GET a release index: a deadline on every attempt, a short retry
+    budget and a size cap. Not fetch_url_content_ex(): that one retries 20
+    times with up to 20 s sleeps, sets no timeout and reads without a
+    bound, which is fine for the API listing it serves but would hold up
+    that listing here, where it is the fallback. The installed opener
+    follows GitHub's redirect to its asset CDN; no credentials are sent,
+    and only `url` itself (no query string) is ever logged.
+    Returns (text, status) like fetch_url_content_ex(): (text, 200);
+    (None, 404) when the release has no such asset; (None, code) for
+    another HTTP refusal; (None, 0) for a network failure or a body that
+    is empty, oversized or not UTF-8."""
+    for attempt in range(attempts):
+        try:
+            req = Request(url)
+            req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            resp = urlopen(req, timeout=timeout)
+            try:
+                data = resp.read(RELEASE_INDEX_MAX_BYTES + 1)
+            finally:
+                resp.close()
+            if not data or len(data) > RELEASE_INDEX_MAX_BYTES:
+                debuglog(debug, "Release index {}: empty or larger than {} bytes".format(url, RELEASE_INDEX_MAX_BYTES))
+                return None, 0
+            return data.decode("utf-8"), 200
+        except HTTPError as e:
+            if e.code == 404:
+                return None, 404
+            debuglog(debug, "Release index {} attempt {}: HTTP {}".format(url, attempt + 1, e.code))
+            if e.code < 500 and e.code not in (408, 429):
+                return None, e.code
+        except UnicodeDecodeError:
+            debuglog(debug, "Release index {}: not UTF-8".format(url))
+            return None, 0
+        except Exception as exc:
+            debuglog(debug, "Release index {} attempt {}: {}".format(url, attempt + 1, exc.__class__.__name__))
+        if attempt < attempts - 1:
+            time.sleep(2 ** attempt)
+    return None, 0
+
+def path_exists_exact(path):
+    """os.path.exists() that also wants the file name's exact case. On a
+    case-insensitive filesystem (Windows, macOS by default) an image cached
+    as "openeuler-24.03-LTS-SP4.qcow2" also answers for "...-lts-sp4...",
+    and a shortcut taken on that would build the sidecar download names
+    from the user's spelling instead of the published one."""
+    if not os.path.exists(path):
+        return False
+    try:
+        return os.path.basename(path) in os.listdir(os.path.dirname(path) or ".")
+    except OSError:
+        return False
+
+def release_index_to_releases(index, os_name, repo, tag):
+    """Turn a builder's releases.json (its machine-readable image index,
+    generated by base-builder's gendata.py and published on every builder
+    release as a release asset) into the API-shaped list that
+    find_latest_release() reads: one release, tagged `tag`, whose assets
+    are the images that release built. An entry is
+    {tag, release, arch, sync, shutdown, desktop, build}; its image is
+    <os>-<tag>.qcow2.zst, and "build": false marks a conf that release did
+    not build, so it has no asset there. The .zst suffix only feeds the
+    name parsing: the download step probes .zst and then .xz itself.
+    Returns None when the document is not an index for os_name, including
+    an entry whose "build" is not a boolean: the caller then falls back to
+    the API listing instead of trusting an index it cannot read."""
+    if not isinstance(index, dict) or index.get("os") != os_name:
+        return None
+    entries = index.get("releases")
+    if not isinstance(entries, list):
+        return None
+    assets = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        entry_tag = entry.get("tag")
+        if not isinstance(entry_tag, str) or not RELEASE_INDEX_TAG_RE.fullmatch(entry_tag):
+            return None
+        built = entry.get("build")
+        if not isinstance(built, bool):
+            return None
+        if not built:
+            continue
+        assets.append({"browser_download_url":
+                       "https://github.com/{}/releases/download/{}/{}-{}.qcow2.zst".format(
+                           repo, tag, os_name, entry_tag)})
+    return [{"tag_name": tag, "published_at": "", "assets": assets}]
+
+def load_release_index(repo, tag, os_name, cache_dir, debug=False):
+    """The builder release's own releases.json, as the API-shaped list of
+    release_index_to_releases(), so the default release can be picked
+    without listing the repository through api.github.com. That API allows
+    60 requests/hour per IP unauthenticated, and CI legs sharing a runner IP
+    ran out of it before any image was downloaded (anyvm-org/docker run
+    46554063002: 29 legs failed on HTTP 403 rate limit). The index is a
+    release asset under releases/download/<tag>/, the same path the images
+    come from, which that limit does not cover.
+
+    A tag's asset does not change, so it is kept next to that release's
+    images (<cache_dir>/<tag>/releases.json) and later runs, offline ones
+    included, read it from disk.
+
+    None sends the caller back to the API listing: no such asset (a builder
+    release older than the index, or a vmactions/ repo), a network failure,
+    or a document that is not an index for os_name."""
+    cache_path = os.path.join(cache_dir, tag, RELEASE_INDEX_NAME)
+    if os.path.exists(cache_path):
+        try:
+            if os.path.getsize(cache_path) > RELEASE_INDEX_MAX_BYTES:
+                raise ValueError("oversized")
+            with open(cache_path, 'r', encoding='utf-8') as f:
+                releases = release_index_to_releases(json.load(f), os_name, repo, tag)
+        except (IOError, OSError, ValueError, RecursionError):
+            # ValueError covers bad JSON and UnicodeDecodeError.
+            releases = None
+        if releases is not None:
+            debuglog(debug, "Release index read from {}".format(cache_path))
+            return releases
+        debuglog(debug, "Ignoring unreadable release index {}".format(cache_path))
+    url = "https://github.com/{}/releases/download/{}/{}".format(repo, tag, RELEASE_INDEX_NAME)
+    content, status = fetch_release_index_text(url, debug)
+    if not content:
+        debuglog(debug, "No release index at {} (status {}), listing releases through the API".format(url, status))
+        return None
+    try:
+        releases = release_index_to_releases(json.loads(content), os_name, repo, tag)
+    except (ValueError, RecursionError):
+        # RecursionError: json gives up on deeply nested input that way.
+        releases = None
+    if releases is None:
+        debuglog(debug, "{} is not a release index for {}, listing releases through the API".format(url, os_name))
+        return None
+    # A uniquely named temporary file (mkstemp opens it O_EXCL, so it never
+    # follows a planted link), then an atomic replace: two anyvm runs
+    # sharing a data dir cannot publish each other's half-written file.
+    tmp_path = None
+    try:
+        tag_dir = os.path.dirname(cache_path)
+        if not os.path.exists(tag_dir):
+            os.makedirs(tag_dir)
+        fd, tmp_path = tempfile.mkstemp(prefix=RELEASE_INDEX_NAME + ".", suffix=".tmp", dir=tag_dir)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+    except (IOError, OSError) as exc:
+        debuglog(debug, "Could not cache the release index at {}: {}".format(cache_path, exc))
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return releases
+
 def tail_serial_log(path, stop_event):
     # Wait for file creation
     start_wait = time.time()
@@ -8830,10 +9062,33 @@ def main():
 
     # Fetch release info
     releases_cache = {}
-    
+
+    def releases_cache_path(repo_slug):
+        return os.path.join(working_dir_os, "{}-releases.json".format(repo_slug.replace("/", "_")))
+
+    def api_listing_has_tag(repo_slug, tag):
+        # True when the API listing cached on disk parses and holds this
+        # release tag with at least one image asset, i.e. get_releases() can
+        # serve it without the network. A stale (older pin) or damaged
+        # listing, or one captured before that release's images finished
+        # uploading, would make the API path ask the API or find nothing.
+        try:
+            with open(releases_cache_path(repo_slug), 'r') as f:
+                data = json.load(f)
+        except (IOError, OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(data, list):
+            return False
+        for r in data:
+            if isinstance(r, dict) and r.get('tag_name') == tag:
+                assets = r.get('assets')
+                return isinstance(assets, list) and any(
+                    isinstance(a, dict) and str(a.get('browser_download_url', '')).endswith((".qcow2.zst", ".qcow2.xz"))
+                    for a in assets)
+        return False
+
     def get_releases(repo_slug, force_refresh=False):
-        cache_name = "{}-releases.json".format(repo_slug.replace("/", "_"))
-        cache_path = os.path.join(working_dir_os, cache_name)
+        cache_path = releases_cache_path(repo_slug)
         if not force_refresh and repo_slug in releases_cache:
             return releases_cache[repo_slug]
         if not force_refresh and os.path.exists(cache_path):
@@ -8893,27 +9148,65 @@ def main():
             
             use_this_builder = False
             found_zst_link = ""
-            
+            tag = "v" + search_builder if not search_builder.startswith("v") else search_builder
+
+            # No --release: propose the default from the builder release's
+            # own releases.json (load_release_index) rather than listing the
+            # repository through api.github.com, so the direct-link path
+            # below can run. The proposal is only committed once that path
+            # resolves the image (see after it); otherwise everything is put
+            # back and the pinned API path below runs exactly as it did
+            # without the index. An API listing already cached on disk that
+            # holds this tag is read by that path without asking the API, so
+            # it keeps precedence and offline runs behave as before.
+            index_selected = False
+            arch_before_index = config['arch']
+            # The builder tag becomes a path component of the index cache and
+            # of its URL, so a --builder value that is not a plain tag (one
+            # holding "/", say) skips the index.
+            if (not config['release'] and RELEASE_INDEX_TAG_RE.fullmatch(tag)
+                    and not api_listing_has_tag(search_repo, tag)):
+                index_releases = load_release_index(search_repo, tag, config['os'], working_dir_os, config['debug'])
+                if index_releases is not None:
+                    index_arch = config['arch']
+                    index_release, _ = find_latest_release(index_releases, index_arch, config['os'], config['debug'])
+                    if not index_release and index_arch == "aarch64" and not arch_specified:
+                        index_arch = ""
+                        index_release, _ = find_latest_release(index_releases, index_arch, config['os'], config['debug'])
+                    if index_release:
+                        config['release'] = index_release
+                        config['arch'] = index_arch
+                        index_selected = True
+
             if config['release']:
                 # Try to construct the URL directly
                 target_zst = "{}-{}.qcow2.zst".format(config['os'], config['release'])
                 if config['arch'] and config['arch'] != 'x86_64':
                     target_zst = "{}-{}-{}.qcow2.zst".format(config['os'], config['release'], config['arch'])
-                
+
                 # URL format: https://github.com/{repo}/releases/download/v{ver}/{filename}
-                tag = "v" + search_builder if not search_builder.startswith("v") else search_builder
-                
                 candidate_url = "https://github.com/{}/releases/download/{}/{}".format(search_repo, tag, target_zst)
                 debuglog(config['debug'], "Checking candidate URL: {}".format(candidate_url))
 
                 # Offline shortcut: when the expected qcow2 is already in the
-                # data dir (downloaded by a previous run), the download step
-                # below is skipped anyway -- do not make a working setup
-                # depend on a network probe of the release URL.
+                # data dir or the --cache-dir (put there by a previous run),
+                # the download step below is skipped anyway -- do not make a
+                # working setup depend on a network probe of the release URL.
+                # The cache-dir path mirrors the download step's
+                # <cachedir>/<os>/v<builder>/<image>.qcow2. The cache dir
+                # holds only the disk, so the sidecars are downloaded under
+                # the name built here: that hit must match the exact case
+                # (path_exists_exact). In the data dir the sidecars sit next
+                # to the disk and resolve the same way it does.
                 local_qcow = os.path.join(working_dir, config['os'], tag,
                                           target_zst[:-len('.zst')])
-                if os.path.exists(local_qcow):
-                    debuglog(config['debug'], "Local image already present ({}), skipping the release URL probe".format(local_qcow))
+                cache_qcow = ""
+                if config.get('cachedir'):
+                    cache_qcow = os.path.join(config['cachedir'], config['os'], tag,
+                                              target_zst[:-len('.zst')])
+                if os.path.exists(local_qcow) or (cache_qcow and path_exists_exact(cache_qcow)):
+                    debuglog(config['debug'], "Local image already present ({}), skipping the release URL probe".format(
+                        local_qcow if os.path.exists(local_qcow) else cache_qcow))
                     use_this_builder = True
                     found_zst_link = candidate_url
                 elif check_url_exists(candidate_url, config['debug']):
@@ -8929,8 +9222,13 @@ def main():
                         debuglog(config['debug'], "Candidate URL (xz) exists!")
                         use_this_builder = True
                         found_zst_link = candidate_url_xz
-                    elif config['arch'] == "aarch64" and not arch_specified:
-                        # Fallback to x86_64 if aarch64 failed and arch was not user-specified
+                    elif config['arch'] == "aarch64" and not arch_specified and not index_selected:
+                        # Fallback to x86_64 if aarch64 failed and arch was not user-specified.
+                        # Not for a release the index proposed for aarch64:
+                        # the index already says that image exists, and
+                        # check_url_exists() is also False when the probe was
+                        # merely inconclusive, so switching here could boot
+                        # x86_64 while the aarch64 image is there.
                         log("No aarch64 image found for {} {} in {}. Trying x86_64 fallback...".format(config['os'], config['release'], search_repo))
                         config['arch'] = "" # Empty string means x86_64 in anyvm
                         # Sync VM arch for debug logging later
@@ -8958,7 +9256,24 @@ def main():
                 # If no release provided, we can't construct URL, but if we're using default builder, we force it
                 if is_default:
                     use_this_builder = True
-            
+
+            if index_selected:
+                if use_this_builder:
+                    if config['arch'] != arch_before_index:
+                        log("No aarch64 release found for {}. Falling back to x86_64.".format(config['os']))
+                    debuglog(config['debug'], "Default release {} from the {} release index".format(config['release'], tag))
+                else:
+                    # The proposed image did not resolve (a failed or
+                    # inconclusive probe). Put back what the index changed
+                    # and take the no-release path above: the default
+                    # builder stays pinned and the API listing of that one
+                    # release picks the release and arch again.
+                    debuglog(config['debug'], "Default release {} from the {} release index did not resolve; listing releases through the API".format(config['release'], tag))
+                    config['release'] = ""
+                    config['arch'] = arch_before_index
+                    if is_default:
+                        use_this_builder = True
+
             if use_this_builder:
                 config['builder'] = search_builder
                 builder_repo = search_repo
@@ -9028,63 +9343,11 @@ def main():
         published_at = ""
         # Find release version if not provided
         if not config['release']:
-            def find_latest_release(data, arch):
-                p_at = ""
-                found_v = ""
-                for r in data:
-                    for asset in r.get('assets', []):
-                        u = asset.get('browser_download_url', '')
-                        if u.endswith("qcow2.zst") or u.endswith("qcow2.xz"):
-                            if arch and arch != "x86_64" and arch not in u:
-                                continue
-                            filename=u.split('/')[-1]
-                            filename= removesuffix(filename, ".qcow2.zst")
-                            filename= removesuffix(filename, ".qcow2.xz")
-                            parts = filename.split('-')
-                            if len(parts) > 1:
-                                ver = parts[1]
-                                if config['os'] in ("openeuler", "libernt"):
-                                    # openEuler release names carry hyphens
-                                    # (22.03-LTS-SP4, 24.03-LTS-SP4), and so
-                                    # do LiberNT's (nt10.0-043-2555): taking
-                                    # only the second token would truncate to
-                                    # "24.03" / "nt10.0" and resolve to a
-                                    # nonexistent image. Use the full
-                                    # remainder after the os prefix, minus a
-                                    # trailing arch token.
-                                    # Other OSes keep the second-token rule:
-                                    # it is what excludes desktop variants
-                                    # (freebsd-15.1-xfce) from auto-select.
-                                    rest = filename.split('-', 1)[1]
-                                    asset_arch = ""
-                                    for _a in ("aarch64", "loongarch64",
-                                               "riscv64", "s390x", "ppc64le"):
-                                        if rest.endswith("-" + _a):
-                                            asset_arch = _a
-                                            rest = removesuffix(rest, "-" + _a)
-                                    # The filter above passes EVERY asset
-                                    # for x86_64 (arch ""), so an arch-only
-                                    # release (say an aarch64 build with no
-                                    # x86_64 image) would otherwise rank
-                                    # here and resolve to an x86_64 image
-                                    # that does not exist. Rank only this
-                                    # arch's own assets.
-                                    if (asset_arch or "x86_64") != (arch or "x86_64"):
-                                        continue
-                                    ver = rest
-                                debuglog(config['debug'], "Candidate release found: {} from asset {}".format(ver, filename))
-                                if p_at and p_at > r.get('published_at', ''):
-                                    continue
-                                if not p_at or cmp_version(ver, found_v) > 0:
-                                    p_at = r.get('published_at', '')
-                                    found_v = ver
-                return found_v, p_at
-
-            config['release'], published_at = find_latest_release(releases_data, config['arch'])
+            config['release'], published_at = find_latest_release(releases_data, config['arch'], config['os'], config['debug'])
             
             if not config['release'] and config['arch'] == "aarch64" and not arch_specified:
                 debuglog(config['debug'], "No aarch64 release found, searching for x86_64 fallback release...")
-                config['release'], published_at = find_latest_release(releases_data, "")
+                config['release'], published_at = find_latest_release(releases_data, "", config['os'], config['debug'])
                 if config['release']:
                     log("No aarch64 release found for {}. Falling back to x86_64.".format(config['os']))
                     config['arch'] = ""
