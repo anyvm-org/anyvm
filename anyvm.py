@@ -11459,6 +11459,18 @@ def main():
             log("FreeBSD {}: using the qemu64 CPU model (mirrors the "
                 "builder's VM_CPU_MODEL pin; pass --cpu-type to "
                 "override)".format(config['release']))
+        elif config['os'] == "netbsd" and config['release'] in ("10.0", "10.1"):
+            # HAND-MAINTAINED mirror of VM_CPU_MODEL=qemu64 in
+            # netbsd-builder's conf/netbsd-10.{0,1}{,-i386}.conf. These
+            # kernels size the FPU save area from CPUID leaf 0xD and have no
+            # room for it when -cpu host passes Intel AMX through (11008
+            # bytes with TILEDATA), so they fault while forking init on AMX
+            # runners (Xeon 6975P-C, 6973P-C). 10.2 has the fix.
+            # --cpu-type overrides.
+            cpu_opts = "qemu64"
+            log("NetBSD {}: using the qemu64 CPU model (mirrors the "
+                "builder's VM_CPU_MODEL pin; pass --cpu-type to "
+                "override)".format(config['release']))
         elif accel in ["kvm", "whpx", "hvf"]:
             if accel == "kvm":
                 if config['os'] == 'dragonflybsd':
