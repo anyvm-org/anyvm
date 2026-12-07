@@ -1,0 +1,260 @@
+name: Headless
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - '*'
+    paths:
+      - '**.py'
+      - '.github/workflows/headless.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The headless / service flags (anyvm-org/anyvm#95): --supervise with a clean
+# ACPI stop and a forced stop, --status-file, --dry-run, --require-accel,
+# --loopback-only, --ssh-port off, --serial off, --mon unix:, --qmp, --seed
+# and the --qcow2-* checks. One alpine 3.24 x86_64 guest under KVM; it runs
+# when alpine or headless is selected by a [testos=...] marker.
+jobs:
+  headless:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=alpine]')
+                 || contains(github.event.head_commit.message, '[testos=headless]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+             ) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Install dependencies
+      run: |
+        apt_install() {
+          sudo apt-get --no-install-recommends -y install "$@" && return 0
+          echo "apt-get install failed against the preinstalled index; refreshing it and retrying."
+          sudo apt-get update -q
+          sudo apt-get --no-install-recommends -y install "$@"
+        }
+        apt_install zstd ovmf qemu-utils qemu-system-x86 ca-certificates xorriso socat
+        sudo chmod 666 /dev/kvm || true
+        # OUT: anyvm's data directory. T: logs, status files, sockets, seed.
+        echo "OUT=$RUNNER_TEMP/headless_output" >> "$GITHUB_ENV"
+        echo "T=$RUNNER_TEMP/headless_tmp" >> "$GITHUB_ENV"
+        mkdir -p "$RUNNER_TEMP/headless_output" "$RUNNER_TEMP/headless_tmp"
+        cat > "$RUNNER_TEMP/headless_tmp/lib.sh" <<'EOF'
+        status_field() { # file field
+          python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2"
+        }
+        wait_state() { # file state seconds anyvm-pid
+          local s="" i
+          for i in $(seq 1 "$3"); do
+            s=""
+            # Only this run's records count; ignore one left by an earlier run.
+            if [ "$(status_field "$1" anyvm_pid 2>/dev/null || true)" = "$4" ]; then
+              s=$(status_field "$1" state 2>/dev/null || true)
+            fi
+            [ "$s" = "$2" ] && return 0
+            case "$s" in failed|stopped)
+              echo "FAIL: state became $s while waiting for $2"; return 1 ;;
+            esac
+            if ! kill -0 "$4" 2>/dev/null; then
+              echo "FAIL: anyvm exited while waiting for state $2 (last: ${s:-none})"; return 1
+            fi
+            sleep 1
+          done
+          echo "FAIL: no state $2 in $1 after $3 s (last: ${s:-none})"
+          return 1
+        }
+        # Stop a background anyvm (and with it QEMU) when a step fails half way.
+        stop_on_exit() { # anyvm-pid
+          trap "kill -TERM $1 2>/dev/null || true; wait $1 2>/dev/null || true" EXIT
+        }
+        qmp() { # socket command...: one session; socat waits up to 3 s for the replies
+          local sock=$1; shift
+          printf '%s\n' '{"execute":"qmp_capabilities"}' "$@" | timeout 10 socat -t 3 - "UNIX-CONNECT:$sock"
+        }
+        check_status() { # file state stop_reason exit_code
+          cat "$1"; echo
+          if [ "$(status_field "$1" state)" != "$2" ] ||
+             [ "$(status_field "$1" stop_reason)" != "$3" ] ||
+             [ "$(status_field "$1" exit_code)" != "$4" ]; then
+            echo "FAIL: expected state=$2 stop_reason=$3 exit_code=$4"
+            return 1
+          fi
+        }
+        EOF
+
+    - name: Option conflicts (no VM)
+      run: |
+        set -e
+        expect_fail() { # expected-message args...
+          want=$1; shift
+          if python3 anyvm.py --os alpine "$@" > "$T/conflict.log" 2>&1; then
+            echo "FAIL: expected an error from: $*"; cat "$T/conflict.log"; exit 1
+          fi
+          if ! grep -qF -- "$want" "$T/conflict.log"; then
+            echo "FAIL: '$*' did not report: $want"; cat "$T/conflict.log"; exit 1
+          fi
+          echo "ok ($*): $want"
+        }
+        zero64=0000000000000000000000000000000000000000000000000000000000000000
+        expect_fail "--supervise conflicts with --detach" --supervise --detach
+        expect_fail "--supervise conflicts with -- <cmd>" --supervise -- uname
+        expect_fail "--supervise conflicts with --mon off" --supervise --mon off
+        expect_fail "--shutdown-timeout-sec requires --supervise" --shutdown-timeout-sec 5
+        expect_fail "--ssh-port off conflicts with -v" --ssh-port off -v "$PWD:/mnt/host"
+        expect_fail "--ssh-port off conflicts with -- <cmd>" --ssh-port off -- uname
+        expect_fail "--serial off conflicts with --vnc console" --serial off --vnc console
+        expect_fail "--serial off conflicts with --console" --serial off --console
+        expect_fail "--require-accel conflicts with --tcg" --require-accel --tcg
+        expect_fail "--loopback-only conflicts with --public" --loopback-only --public
+        expect_fail "--loopback-only conflicts with --remote-vnc" --loopback-only --remote-vnc cf
+        expect_fail "--qcow2-sha256 requires --qcow2" --qcow2-sha256 "$zero64"
+        expect_fail "--seed file does not exist" --seed "$T/does-not-exist.iso"
+        expect_fail "--status-file parent directory does not exist" --status-file "$T/no/such/dir/status.json"
+        expect_fail "--status-file" --status-file "$T"
+
+    - name: Supervised clean stop (ssh on, require-accel, status file)
+      run: |
+        set -e
+        . "$T/lib.sh"
+        python3 anyvm.py --os alpine --release 3.24 --data-dir "$OUT" --vnc off \
+          --require-accel --supervise --status-file "$T/st1.json" > "$T/t1.log" 2>&1 &
+        pid=$!
+        stop_on_exit "$pid"
+        wait_state "$T/st1.json" running 900 "$pid" || { cat "$T/t1.log"; exit 1; }
+        qpid=$(status_field "$T/st1.json" qemu_pid)
+        accel=$(status_field "$T/st1.json" accel)
+        [ "$accel" = "kvm" ] || { echo "FAIL: accel is $accel, expected kvm"; exit 1; }
+        sleep 5
+        kill -TERM "$pid"
+        rc=0; wait "$pid" || rc=$?
+        tail -5 "$T/t1.log"
+        [ "$rc" = 0 ] || { echo "FAIL: anyvm exited $rc, expected 0"; exit 1; }
+        check_status "$T/st1.json" stopped clean 0
+        if kill -0 "$qpid" 2>/dev/null; then echo "FAIL: QEMU $qpid still alive"; exit 1; fi
+        grep -q "Guest powered off after ACPI request" "$T/t1.log"
+
+    - name: qcow2 checks and dry-run
+      run: |
+        set -e
+        img=$(ls "$OUT"/alpine/v*/alpine-3.24.qcow2 | head -1)
+        echo "image: $img"
+        echo "IMG=$img" >> "$GITHUB_ENV"
+        sum=$(sha256sum "$img" | cut -d' ' -f1)
+        size=$(stat -c %s "$img")
+        python3 anyvm.py --os alpine --qcow2 "$img" --qcow2-sha256 "$sum" --qcow2-size "$size" --dry-run > /dev/null
+        bad=$(echo "$sum" | tr 0-9a-f 1-9a-f0)
+        if python3 anyvm.py --os alpine --qcow2 "$img" --qcow2-sha256 "$bad" --dry-run > /dev/null 2>&1; then
+          echo "FAIL: a wrong --qcow2-sha256 was accepted"; exit 1
+        fi
+        if python3 anyvm.py --os alpine --qcow2 "$img" --qcow2-size 1 --dry-run > /dev/null 2>&1; then
+          echo "FAIL: a wrong --qcow2-size was accepted"; exit 1
+        fi
+        mkdir -p "$T/seed"
+        printf 'instance-id: headless\nlocal-hostname: headless\n' > "$T/seed/meta-data"
+        printf '#cloud-config\n' > "$T/seed/user-data"
+        xorriso -as mkisofs -o "$T/seed.iso" -V cidata -J -r "$T/seed" > /dev/null 2>&1
+        python3 anyvm.py --os alpine --qcow2 "$img" --snapshot --dry-run --require-accel \
+          --loopback-only --ssh-port off --serial off --vnc off \
+          --mon "unix:$T/dry-hmp.sock" --qmp "$T/dry-qmp.sock" -p 18080:80 --seed "$T/seed.iso" \
+          > "$T/dry.out"
+        python3 - "$T/dry.out" "$T" <<'EOF'
+        import json, sys
+        argv = json.loads(open(sys.argv[1]).read().splitlines()[-1])["qemu"]
+        tmp = sys.argv[2]
+        print("\n".join(argv))
+        def value(flag):
+            return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == flag]
+        netdev = [v for v in value("-netdev") if v.startswith("user,")]
+        assert len(netdev) == 1, netdev
+        fwds = [o for o in netdev[0].split(",") if o.startswith("hostfwd=")]
+        assert fwds == ["hostfwd=tcp:127.0.0.1:18080-:80"], fwds
+        assert value("-monitor") == ["unix:{}/dry-hmp.sock,server=on,wait=off".format(tmp)], value("-monitor")
+        assert value("-qmp") == ["unix:{}/dry-qmp.sock,server=on,wait=off".format(tmp)], value("-qmp")
+        assert any(v.startswith("file,id=serial0,") for v in value("-chardev")), value("-chardev")
+        assert any("seed.iso" in v and "readonly=on" in v for v in value("-drive")), value("-drive")
+        assert any("accel=kvm" in v for v in value("-machine")), value("-machine")
+        assert "-vnc" not in argv, "a VNC server is configured"
+        print("dry-run argv checks passed")
+        EOF
+        for f in "$T/dry-hmp.sock" "$T/dry-qmp.sock"; do
+          if [ -e "$f" ]; then echo "FAIL: --dry-run created $f"; exit 1; fi
+        done
+
+    - name: Supervised forced stop (ssh off, sockets, loopback, status file)
+      run: |
+        set -e
+        . "$T/lib.sh"
+        python3 anyvm.py --os alpine --qcow2 "$IMG" --snapshot --data-dir "$OUT" \
+          --ssh-port off --serial off --vnc off --loopback-only -p 18080:80 \
+          --mon "unix:$T/hmp.sock" --qmp "$T/qmp.sock" \
+          --supervise --shutdown-timeout-sec 3 --status-file "$T/st2.json" > "$T/t2.log" 2>&1 &
+        pid=$!
+        stop_on_exit "$pid"
+        wait_state "$T/st2.json" running 120 "$pid" || { cat "$T/t2.log"; exit 1; }
+        qpid=$(status_field "$T/st2.json" qemu_pid)
+        sleep 3
+        stat -c '%a %n' "$T/hmp.sock" "$T/qmp.sock"
+        for f in "$T/hmp.sock" "$T/qmp.sock"; do
+          case "$(stat -c %a "$f")" in
+            [0-7]00) ;;
+            *) echo "FAIL: $f is open to group or others"; exit 1 ;;
+          esac
+        done
+        listeners=$(ss -ltnpH | grep "pid=$qpid," | awk '{print $4}' | sort -u)
+        echo "QEMU listeners: $listeners"
+        [ "$listeners" = "127.0.0.1:18080" ] || { echo "FAIL: unexpected QEMU listeners"; exit 1; }
+        qmp "$T/qmp.sock" '{"execute":"query-status"}' | tee "$T/qmp.out"
+        grep -q '"status": "running"' "$T/qmp.out"
+        # A paused guest cannot answer the ACPI request, so the stop must be forced.
+        qmp "$T/qmp.sock" '{"execute":"stop"}' '{"execute":"query-status"}' | tee "$T/qmp2.out"
+        grep -q '"status": "paused"' "$T/qmp2.out" || { echo "FAIL: the guest did not pause"; exit 1; }
+        t0=$(date +%s)
+        kill -TERM "$pid"
+        rc=0; wait "$pid" || rc=$?
+        elapsed=$(( $(date +%s) - t0 ))
+        tail -5 "$T/t2.log"
+        [ "$rc" = 124 ] || { echo "FAIL: anyvm exited $rc, expected 124"; exit 1; }
+        # --shutdown-timeout-sec 3: the kill must come after the grace period, not before it.
+        [ "$elapsed" -ge 3 ] && [ "$elapsed" -le 30 ] \
+          || { echo "FAIL: forced stop took $elapsed s, expected 3..30"; exit 1; }
+        check_status "$T/st2.json" stopped forced 124
+        if kill -0 "$qpid" 2>/dev/null; then echo "FAIL: QEMU $qpid still alive"; exit 1; fi
+        [ -s "$OUT/alpine/alpine-custom.serial.log" ] || { echo "FAIL: no --serial off log"; exit 1; }
+
+    - name: Seed disk visible in the guest
+      run: |
+        set -e
+        # QEMU outlives a `-- <cmd>` run; quit it through the monitor whatever happens.
+        trap 'echo quit | timeout 5 socat - "UNIX-CONNECT:$T/hmp4.sock" > /dev/null 2>&1 || true' EXIT
+        # The release image, not --qcow2: a --qcow2 run has no guest key of its own.
+        python3 anyvm.py --os alpine --release 3.24 --snapshot --data-dir "$OUT" --vnc off \
+          --mon "unix:$T/hmp4.sock" --seed "$T/seed.iso" \
+          -- "cat /sys/block/vdb/ro; blkid /dev/vdb" > "$T/t4.log" 2>&1 || { cat "$T/t4.log"; exit 1; }
+        grep -v '^\[' "$T/t4.log"
+        grep -qx '1' "$T/t4.log" || { echo "FAIL: the seed disk is not read-only"; exit 1; }
+        grep -q 'LABEL="cidata"' "$T/t4.log" || { echo "FAIL: the seed label was not seen"; exit 1; }
+
+    - name: Upload logs
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: headless-logs
+        path: |
+          ${{ runner.temp }}/headless_tmp/*.log
+          ${{ runner.temp }}/headless_tmp/*.json
+          ${{ runner.temp }}/headless_output/**/*.log
+        if-no-files-found: ignore

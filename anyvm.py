@@ -5,6 +5,7 @@ from __future__ import print_function
 import sys
 import os
 import platform
+import signal
 import subprocess
 import time
 import socket
@@ -22,6 +23,7 @@ import asyncio
 import base64
 import hashlib
 import struct
+import stat
 import collections
 import ssl
 import ipaddress
@@ -465,6 +467,8 @@ def is_browser_available():
                     with open('/proc/version', 'r') as f:
                         if 'microsoft' in f.read().lower():
                             return True
+            except _AnyvmStopRequest:
+                raise
             except:
                 pass
             # Linux: Check if DISPLAY or WAYLAND_DISPLAY is set
@@ -474,6 +478,8 @@ def is_browser_available():
             # macOS: Check if likely in a GUI session (not over SSH)
             if not os.environ.get('SSH_CLIENT') and not os.environ.get('SSH_TTY'):
                 return True
+    except _AnyvmStopRequest:
+        raise
     except:
         pass
     return False
@@ -2499,10 +2505,15 @@ class VNCWebProxy:
     async def send_monitor_command(self, cmd):
         if not self.qmon_port:
             return
+        unix_monitor = isinstance(self.qmon_port, str) and self.qmon_port.startswith("unix:")
+        address = self.qmon_port if unix_monitor else "127.0.0.1:{}".format(self.qmon_port)
         try:
-            reader, writer = await asyncio.open_connection('127.0.0.1', self.qmon_port)
-            sock = writer.get_extra_info('socket')
-            if sock: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if unix_monitor:
+                reader, writer = await asyncio.open_unix_connection(self.qmon_port[5:])
+            else:
+                reader, writer = await asyncio.open_connection('127.0.0.1', self.qmon_port)
+                sock = writer.get_extra_info('socket')
+                if sock: sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             writer.write((cmd + "\n").encode())
             await writer.drain()
             # Wait a bit for command to be processed
@@ -2516,7 +2527,7 @@ class VNCWebProxy:
             # Re-implement log locally as we're in the proxy process
             t = time.time()
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) + ".{:03d}".format(int(t % 1 * 1000))
-            err_msg = "[{}] [VNCProxy] Failed to send monitor command '{}' to 127.0.0.1:{}: {}\n".format(ts, cmd, self.qmon_port, e)
+            err_msg = "[{}] [VNCProxy] Failed to send monitor command '{}' to {}: {}\n".format(ts, cmd, address, e)
             print(err_msg.strip())
             if self.error_log_path:
                 try:
@@ -2886,8 +2897,16 @@ def start_vnc_web_proxy(vnc_port, web_port, vm_info="", qemu_pid=None, audio_ena
             except: pass
         debuglog(debug, "Tunnel: stopped")
 
+_fatal_hooks = []
+
+
 def fatal(msg):
     print("Error: {}".format(msg), file=sys.stderr)
+    for hook in tuple(_fatal_hooks):
+        try:
+            hook()
+        except BaseException:
+            pass
     sys.exit(1)
 
 def print_usage():
@@ -2916,11 +2935,14 @@ Options:
                          8 with hardware acceleration, 2 under TCG).
   --cpu-type <type>      Specific CPU model (e.g., cortex-a72, host).
   --nc <type>            Network card model (e.g., virtio-net-pci, e1000).
-  --ssh-port <port>      Host port forwarding for SSH (Default: auto-detected free port).
+  --ssh-port <port|off>  Host port for the guest control channel (default: auto-detected free port).
+                         Use "off" to disable it and skip guest readiness checks.
   --ssh-name <name>      Add an extra SSH alias for the VM (e.g., ssh vmname).
                                                  When set, it will be added to the port-based alias entry.
   --host-ssh-port <port> Host SSH port reachable from the guest (Default: 22).
-  --serial <port>        Expose the VM serial console on the given TCP port (auto-select starting 7000 if omitted).
+  --serial <port|off>    Expose the VM serial console on a TCP port (auto-select starting 7000 if omitted).
+                         Use "off" for file logging without a TCP serial listener
+                         (conflicts with --console and --vnc console).
   --enable-ipv6          Enable IPv6 in QEMU user networking (slirp). (Default: disabled)
   -p <mapping>           Custom port mapping. Can be used multiple times.
                          Formats: host:guest, tcp:host:guest, udp:host:guest.
@@ -2958,6 +2980,12 @@ Options:
                          images) elsewhere. An installed copy never writes into
                          its own package directory.
   --cache-dir <dir>      Directory to cache extracted qcow2 files (avoids re-download and re-extract).
+  --dry-run              Print the QEMU argument list as JSON and exit. Uses
+                         local images and firmware; creates no files and downloads nothing.
+  --qcow2-sha256 <hex>   Verify the local --qcow2 file's SHA-256 (64 hex digits).
+  --qcow2-sha512 <hex>   Verify the local --qcow2 file's SHA-512 (128 hex digits).
+  --qcow2-size <bytes>   Verify the local --qcow2 file's size in bytes.
+  --seed <file>          Attach a read-only raw NoCloud seed disk.
   --disktype <type>      Disk interface type (e.g., virtio, ide).
                          Default: virtio (ide for dragonflybsd).
   --uefi                 Enable UEFI boot (Implicit for FreeBSD).
@@ -2981,7 +3009,8 @@ Options:
   --vnc-password <pwd>   Set a password for the VNC Web UI. A random 6-char password is generated if omitted.
   --remote-vnc           Create a public URL for the VNC Web UI using Cloudflare, Localhost.run, Pinggy, or Serveo.
                          Usage: --remote-vnc (auto), --remote-vnc cf, --remote-vnc lhr, --remote-vnc pinggy, --remote-vnc serveo.
-                         Enabled by default if no local browser is detected (e.g., in Cloud Shell).
+                         Enabled by default if no local browser is detected (e.g., in Cloud Shell),
+                         unless --loopback-only is set.
                          Use "--remote-vnc no" to disable.
   --remote-vnc-link-file Specify a file to write the remote VNC link to (instead of the default .remote file).
   --vga <type>           VGA device type (e.g., virtio, std, virtio-gpu, cirrus). Default: virtio
@@ -2989,10 +3018,14 @@ Options:
                          7.9-xfce; virtio kept for OpenBSD/aarch64 desktop releases since
                          cirrus_drv is amd64-only and viogpu+wsfb works on arm64).
   --res, --resolution    Set initial screen resolution (e.g., 1280x800). Default: 1280x800.
-  --mon <port>           QEMU monitor telnet port (localhost).
+  --mon <target>         QEMU monitor telnet port (localhost), off, or
+                         unix:<path> for a private Unix socket (non-Windows).
+  --qmp <path>           Expose QMP on a private Unix socket (non-Windows).
   --public               Listen on 0.0.0.0 for mapped ports instead of 127.0.0.1 + LAN IPs.
   --public-vnc           Listen on 0.0.0.0 for the VNC web interface instead of 127.0.0.1 + LAN IPs.
   --public-ssh           Listen on 0.0.0.0 for the SSH port instead of 127.0.0.1 + LAN IPs.
+  --loopback-only        Bind host listeners to 127.0.0.1 only; conflicts with
+                         --public, --public-vnc, --public-ssh, and an enabled --remote-vnc.
   --accept-vm-ssh        Authorize the VM's public key on the host (enables reverse SSH).
   --whpx                 (Windows) Force WHPX acceleration. Normally not needed:
                          WHPX is auto-enabled when the Windows Hypervisor
@@ -3000,9 +3033,15 @@ Options:
   --tcg                  Force pure software emulation (no KVM/HVF/WHPX). Slow;
                          useful when hardware acceleration is unavailable or
                          misbehaving. Generic -- applies to any guest.
+  --require-accel        Refuse to start the guest under TCG. Conflicts with --tcg.
   --debug                Enable verbose debug logging.
   --detach, -d           Run QEMU in background.
   --console, -c          Run QEMU in foreground (console mode).
+  --supervise            Stay in the foreground and power down the VM on a stop signal.
+  --shutdown-timeout-sec <n>
+                         Seconds to wait for ACPI shutdown with --supervise (default: 90).
+  --status-file <path>   Atomically write VM lifecycle status as JSON.
+                         Conflicts with --attach.
   --builder <ver>        Specify a specific vmactions builder version tag.
   --snapshot             Enable QEMU snapshot mode (changes are not saved).
   --boot-timeout-sec <n> Boot timeout in seconds before QEMU is killed and retried once.
@@ -3065,7 +3104,7 @@ Examples:
 
 """)
 
-def get_private_ips():
+def get_private_ips(resolve_hostname=True):
     """Return a list of non-public IPv4 addresses on this machine (RFC1918, CGNAT/Tailscale, etc.)."""
     import ipaddress
     private_ips = []
@@ -3112,7 +3151,7 @@ def get_private_ips():
         pass
     # Method 2: getaddrinfo (fallback, may miss tun/tap interfaces)
     # Only used if Method 1 found nothing
-    if not private_ips:
+    if not private_ips and resolve_hostname:
         try:
             for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
                 _add(info[4][0])
@@ -4008,23 +4047,49 @@ DEAD_VM_CHECK_SECONDS = 120
 # command that follow may legitimately run for hours, so they stay unbounded.
 GUEST_TIME_READ_TIMEOUT_SEC = 15
 
-def _qmon_send(monitor_port, command, timeout=2.0):
-    """Send a single HMP command to the QEMU monitor TCP port, return the reply text or None.
+def _qmon_send(monitor_port, command, timeout=2.0, total_timeout=None):
+    """Send one HMP command over TCP or a Unix socket and return the reply or None.
 
     CRITICAL: do NOT send the HMP 'quit' command -- it terminates QEMU itself.
-    We close the TCP socket from our side instead; the monitor server (started
-    with server,nowait) keeps listening for new clients.
+    We close the connection from our side instead; the monitor server keeps
+    listening for new clients.
     """
+    unavailable = None
+    if not monitor_port:
+        return unavailable
+    connect_timeout = 2.0 if total_timeout is None else min(2.0, total_timeout)
+    deadline = None if total_timeout is None else time.monotonic() + total_timeout
+    s = None
     try:
-        s = socket.create_connection(('127.0.0.1', int(monitor_port)), timeout=2.0)
-    except (socket.error, OSError, ValueError):
-        return None
+        if isinstance(monitor_port, str) and monitor_port.startswith("unix:"):
+            if not hasattr(socket, 'AF_UNIX'):
+                return unavailable
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(connect_timeout)
+            s.connect(monitor_port[5:])
+        else:
+            s = socket.create_connection(('127.0.0.1', int(monitor_port)), timeout=connect_timeout)
+    except (OSError, ValueError):
+        if s is not None:
+            s.close()
+        return unavailable
     chunks = []
     try:
-        s.settimeout(timeout)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return unavailable
+            s.settimeout(min(timeout, remaining))
+        else:
+            s.settimeout(timeout)
         s.sendall((command + "\n").encode('utf-8'))
         # Read whatever the monitor emits until a brief idle period (timeout).
         while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                s.settimeout(min(timeout, remaining))
             try:
                 data = s.recv(4096)
             except socket.timeout:
@@ -4046,6 +4111,486 @@ def _qmon_send(monitor_port, command, timeout=2.0):
     text = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', text)
     text = text.replace('\b', '').replace('\r', '')
     return text
+
+
+def validate_unix_socket_path(flag, path, check_existing=True):
+    if IS_WINDOWS:
+        fatal("{} Unix sockets are not supported on Windows hosts.".format(flag))
+    if not path:
+        fatal("{} requires a Unix socket path.".format(flag))
+    path = os.path.abspath(path)
+    limit = 108 if sys.platform.startswith("linux") else 104
+    if len(os.fsencode(path)) >= limit:
+        fatal("{} Unix socket path must be shorter than {} bytes: {}".format(flag, limit, path))
+    parent = os.path.dirname(path)
+    if not os.path.isdir(parent):
+        fatal("{} Unix socket parent directory does not exist: {}".format(flag, parent))
+    # Check before image and log preparation can touch any existing file.
+    if check_existing:
+        unix_socket_exists(flag, path)
+    return path
+
+
+def unix_socket_exists(flag, path):
+    # Treat symlinks as non-sockets, including ones that point at a socket.
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        fatal("{} could not inspect Unix socket path {}: {}".format(flag, path, exc))
+    if not stat.S_ISSOCK(mode):
+        fatal("{} refuses to replace a non-socket at {}".format(flag, path))
+    return True
+
+
+def launch_qemu(command, unix_sockets, **popen_kwargs):
+    if not unix_sockets:
+        return subprocess.Popen(command, **popen_kwargs)
+
+    # Verify both paths again before unlinking either one.
+    existing_sockets = [(flag, path) for flag, path in unix_sockets
+                        if unix_socket_exists(flag, path)]
+    stale_sockets = []
+    for flag, path in existing_sockets:
+        if not hasattr(socket, "AF_UNIX"):
+            fatal("{} cannot check an existing Unix socket on this host: {}".format(flag, path))
+        try:
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        except OSError as exc:
+            fatal("{} could not probe the existing Unix socket {}: {}".format(flag, path, exc))
+        with probe:
+            probe.settimeout(1)
+            try:
+                probe.connect(path)
+            except ConnectionRefusedError:
+                stale_sockets.append((flag, path))
+                continue
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                fatal("{} could not check whether Unix socket {} is in use: {}".format(flag, path, exc))
+        fatal("{} {} is in use by a running process.".format(flag, path))
+    for flag, path in stale_sockets:
+        if not unix_socket_exists(flag, path):
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fatal("{} could not remove stale Unix socket {}: {}".format(flag, path, exc))
+
+    # QEMU inherits the mask so its monitor sockets are owner-only from creation.
+    previous_umask = os.umask(0o077)
+    try:
+        return subprocess.Popen(command, **popen_kwargs)
+    finally:
+        os.umask(previous_umask)
+
+
+def require_distinct_status_path(status_path, other_path, other_name):
+    if (status_path and other_path and
+            os.path.normcase(os.path.realpath(status_path)) ==
+            os.path.normcase(os.path.realpath(other_path))):
+        fatal("--status-file conflicts with {} at {}.".format(other_name, status_path))
+
+
+def protect_cached_status_path(status_path, config, working_dir):
+    # The starting record precedes release selection. Protect managed image
+    # and sidecar names before the exact launch paths are available.
+    # Atomic replacement replaces the final symlink itself, if there is one.
+    directory, filename = os.path.split(os.path.normcase(status_path))
+    directory = os.path.normcase(os.path.realpath(directory))
+    os_name = os.path.normcase(config['os'])
+    if not os_name or not filename.startswith(os_name + "-"):
+        return
+    for root in (working_dir, config['cachedir']):
+        if not root:
+            continue
+        os_dir = os.path.normcase(os.path.realpath(os.path.join(root, config['os'])))
+        if directory != os_dir and not (
+                os.path.dirname(directory) == os_dir and os.path.basename(directory).startswith("v")):
+            continue
+        for suffix, other_name in (
+                ("-host.id_rsa", "the VM SSH private key"),
+                ("-id_rsa.pub", "the VM SSH public key"),
+                (".qcow2", "the VM image"),
+                (".profile.json", "the VM profile"),
+                (".serial.log", "the serial log"),
+                (".qemu.log", "the QEMU log"),
+                (".vncproxy.log", "the VNC proxy log"),
+                (".remote", "the VNC tunnel URL"),
+                (".fd", "a QEMU launch file")):
+            if suffix in ("-host.id_rsa", "-id_rsa.pub") and (config['ssh_disabled'] or config['qcow2']):
+                continue
+            if filename.endswith(suffix):
+                fatal("--status-file conflicts with {} at {}.".format(other_name, status_path))
+
+
+class _QemuStatus:
+    def __init__(self, config, serial_log=None, hostfwd_specs=None):
+        self.path = config['status_file']
+        self.written = False
+        self.failed_written = False
+        self.warned = False
+        self.data = {
+            "schema": 1,
+            "anyvm_pid": os.getpid(),
+            "qemu_pid": None,
+            "accel": None,
+            "exit_code": None,
+            "stop_reason": None,
+        }
+        self.describe_vm(config, serial_log, hostfwd_specs)
+
+    def describe_vm(self, config, serial_log, hostfwd_specs):
+        monitor = config['qmon'] or None
+        if monitor and not monitor.startswith("unix:"):
+            monitor = "tcp:127.0.0.1:" + monitor
+        arch = config['arch']
+        if arch == "amd64":
+            arch = "x86_64"
+        elif arch in ("arm", "arm64"):
+            arch = "aarch64"
+        forwards = []
+        for proto, host_addr, host_port, guest_port in hostfwd_specs or ():
+            host_port_num = self._port(host_port)
+            guest_port_num = self._port(guest_port)
+            if host_port_num is not None and guest_port_num is not None:
+                forwards.append({
+                    "proto": proto, "host_addr": host_addr,
+                    "host_port": host_port_num, "guest_port": guest_port_num,
+                })
+        self.data.update({
+            "os": config['os'] or None,
+            "release": config['release'] or None,
+            "arch": arch or ("x86_64" if serial_log is not None else None),
+            "qmp": config['qmp'],
+            "monitor": monitor,
+            "serial_log": serial_log,
+            "serial_tcp": self._port(config['serialport']),
+            "ssh_port": self._port(config['sshport']),
+            "forwards": forwards if hostfwd_specs is not None else None,
+            "supervised": config['supervise'],
+        })
+
+    @staticmethod
+    def _port(value):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _accel(self, command):
+        # Use the actual launch arguments, including a retry's rewritten
+        # machine option. These fixed machine types use TCG even when host
+        # accelerator detection selected hardware for the CPU defaults.
+        if self.data["arch"] in ("riscv64", "sparc64", "armv7", "loongarch64"):
+            return "tcg"
+        machine = next((value for flag, value in zip(command, command[1:])
+                        if flag == "-machine"), "")
+        return next((option[6:] for option in machine.split(",")
+                     if option.startswith("accel=")), "tcg")
+
+    def write(self, state, **fields):
+        self.data.update(fields, state=state,
+                         updated=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        fd = temp_path = None
+        # A fresh name in the same directory, opened O_EXCL. Mode 0o666 lets
+        # the umask decide, as a plain open() would: the file is meant for
+        # monitors that may run as another user (mkstemp would force 0600).
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                 getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            for attempt in range(10):
+                candidate = os.path.join(
+                    os.path.dirname(self.path) or ".",
+                    "{}.{}.tmp".format(os.path.basename(self.path), os.urandom(6).hex()))
+                try:
+                    fd = os.open(candidate, flags, 0o666)
+                    break
+                except FileExistsError:
+                    if attempt == 9:
+                        raise
+            temp_path = candidate
+            with os.fdopen(fd, "w", encoding="ascii", newline="\n") as output:
+                fd = None
+                output.write(json.dumps(self.data, sort_keys=True, indent=2))
+            os.replace(temp_path, self.path)
+            temp_path = None
+            self.written = True
+            return True
+        except OSError as exc:
+            if not self.warned:
+                self.warned = True
+                try:
+                    log("Warning: could not write --status-file {}: {}".format(self.path, exc))
+                except OSError:
+                    pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+        return False
+
+    def starting(self, command=None):
+        _fatal_hooks.append(self.failed)
+        self.write("starting", accel=self._accel(command) if command is not None else None)
+
+    def booted(self, proc, command):
+        self.write("booting", qemu_pid=proc.pid, accel=self._accel(command))
+
+    def failed(self):
+        if self.written and not self.failed_written:
+            self.failed_written = self.write("failed", exit_code=1, stop_reason="error")
+
+    def abandoned(self):
+        # The run ended unsuccessfully before the guest was up without going
+        # through fatal() (Ctrl-C while downloading, an unexpected error).
+        # Never leave a "starting" or "booting" record for a monitor to wait on.
+        if self.data.get("state") in ("starting", "booting"):
+            self.failed()
+
+    def close(self):
+        if self.failed in _fatal_hooks:
+            _fatal_hooks.remove(self.failed)
+
+
+class _AnyvmStopRequest(BaseException):
+    """Unwind boot or sync on a supervised stop signal."""
+
+
+class _QemuSupervisor:
+    def __init__(self, monitor, timeout, log_path, status):
+        self.monitor = monitor
+        self.timeout = timeout
+        self.log_path = log_path
+        self.status = status
+        self.outcome = (1, "error")
+        self.proc = None
+        self.command = None
+        self.proxy = None
+        self.starting = False
+        self.stop_requested = False
+        self.stopping = False
+        self.force_now = False
+        self.closing = False
+        self.previous_handlers = {}
+        self.hooked = False
+        self.drainers = []
+        self.aborted_proc = None
+
+    def _request_stop(self, signum, frame):
+        if self.stop_requested or self.stopping:
+            self.force_now = True
+            return
+        if not self.closing:
+            self.stop_requested = True
+            # A signal during Popen must wait until we have the child handle.
+            if not self.starting:
+                raise _AnyvmStopRequest()
+
+    def _check_stop(self):
+        if self.stop_requested:
+            raise _AnyvmStopRequest()
+
+    def launch(self, command, unix_sockets):
+        # Terminal signals should reach anyvm first so it can shut down QEMU
+        # through ACPI rather than QEMU handling the terminal signal itself.
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                 if IS_WINDOWS else {"start_new_session": True})
+        self.starting = True
+        try:
+            if not self.hooked:
+                # Stop signal delivery before fatal callbacks publish status.
+                _fatal_hooks.insert(0, self.abort)
+                self.hooked = True
+                # Install handlers before Popen so a stop received while the
+                # child is starting can be deferred until its handle is saved.
+                for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
+                    signum = getattr(signal, name, None)
+                    if signum is not None:
+                        self.previous_handlers[signum] = signal.signal(signum, self._request_stop)
+            self.proc = launch_qemu(command, unix_sockets, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **group)
+            self.command = command
+            if self.status:
+                self.status.booted(self.proc, command)
+        finally:
+            self.starting = False
+        self._check_stop()
+        return self.proc
+
+    def launch_proxy(self, command, **popen_kwargs):
+        self.starting = True
+        try:
+            self.proxy = subprocess.Popen(command, **popen_kwargs)
+        finally:
+            self.starting = False
+        self._check_stop()
+        return self.proxy
+
+    def _start_draining(self):
+        if self.drainers:
+            return
+        lock = threading.Lock()
+
+        def drain(pipe):
+            with pipe:
+                try:
+                    with open(self.log_path, "ab") as output:
+                        for chunk in iter(lambda: pipe.read1(65536), b""):
+                            with lock:
+                                output.write(chunk)
+                                output.flush()
+                except OSError as exc:
+                    log("Warning: could not save QEMU output to {}: {}".format(self.log_path, exc))
+                    # Continue reading so a log failure cannot block QEMU.
+                    try:
+                        while pipe.read1(65536):
+                            pass
+                    except OSError:
+                        pass
+
+        self.starting = True
+        try:
+            for pipe in (self.proc.stdout, self.proc.stderr):
+                thread = threading.Thread(target=drain, args=(pipe,), daemon=True)
+                thread.start()
+                self.drainers.append(thread)
+        finally:
+            self.starting = False
+
+    def guest_ready(self):
+        if self.status:
+            # Keep a stop request from interrupting temporary file creation.
+            self.starting = True
+            try:
+                self.status.write("running")
+            finally:
+                self.starting = False
+        self._check_stop()
+
+    def wait(self):
+        self._check_stop()
+        log("Supervising QEMU (PID {}); send SIGTERM to power the guest off.".format(self.proc.pid))
+        self._start_draining()
+        self._check_stop()
+        while self.proc.poll() is None:
+            self._check_stop()
+            time.sleep(0.2)
+        self.closing = True
+        return self._exited(self.proc.returncode)
+
+    def _finish(self, exit_code, reason):
+        self.outcome = (exit_code, reason)
+        return exit_code
+
+    def _exited(self, exit_code, powerdown_sent=False):
+        if powerdown_sent and exit_code == 0:
+            log("Guest powered off after ACPI request (QEMU exit code {}).".format(exit_code))
+            return self._finish(exit_code, "clean")
+        log("QEMU exited (exit code {}).".format(exit_code))
+        return self._finish(exit_code, "qemu-exit")
+
+    def stop(self, wait_timer_stop=None):
+        self.stopping = True
+        code = self.proc.poll()
+        acpi_off = machine_arg_has_acpi_off(self.command)
+        if code is not None or acpi_off or self.force_now:
+            log("Stop requested for QEMU (PID {}).".format(self.proc.pid))
+        else:
+            log("Stop requested: sending ACPI power-off (timeout {} s).".format(self.timeout))
+        if self.status:
+            self.status.write("stopping")
+        if wait_timer_stop is not None:
+            wait_timer_stop.set()
+        if code is not None:
+            return self._exited(code)
+        self._start_draining()
+        started = time.monotonic()
+        if acpi_off:
+            log("ACPI powerdown cannot reach this guest because ACPI is off.")
+        elif not self.force_now:
+            powerdown_sent = False
+            next_send = 0.0
+            while not self.force_now:
+                code = self.proc.poll()
+                if code is not None:
+                    return self._exited(code, powerdown_sent)
+                elapsed = time.monotonic() - started
+                if elapsed >= self.timeout:
+                    break
+                poll_delay = min(self.timeout, elapsed + 0.2) - elapsed
+                if not powerdown_sent and elapsed >= next_send:
+                    # Without a guest probe, QEMU may still be opening HMP.
+                    # Once a request has been sent, leave the guest to finish it.
+                    # Keep the connection open until the reply (at most 1 s):
+                    # HMP drops a command whose client disconnects at once.
+                    try:
+                        reply = _qmon_send(self.monitor, "system_powerdown",
+                                           total_timeout=min(1.0, self.timeout - elapsed))
+                    except OSError:
+                        reply = None
+                    powerdown_sent = reply is not None
+                    next_send = elapsed + 1
+                else:
+                    time.sleep(poll_delay)
+        if acpi_off:
+            reason = "because ACPI is off"
+        elif self.force_now:
+            reason = "after another stop signal (timeout: {} s)".format(self.timeout)
+        else:
+            reason = "after {} s".format(self.timeout)
+        self.abort()
+        log("QEMU forced stop (PID {}) {}.".format(self.proc.pid, reason))
+        return self._finish(124, "forced")
+
+    def abort(self):
+        self.closing = True
+        if self.proc is not None and self.proc is not self.aborted_proc and self.proc.poll() is None:
+            self.aborted_proc = self.proc
+            try:
+                self.proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                log("QEMU (PID {}) did not exit within 10 s of SIGKILL.".format(self.proc.pid))
+
+    def close(self):
+        self.closing = True
+        try:
+            try:
+                self.abort()
+            finally:
+                if self.proxy is not None:
+                    terminate_process(self.proxy, "VNC Proxy", grace_seconds=1)
+                    try:
+                        self.proxy.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                for thread in self.drainers:
+                    thread.join(0.2)
+        finally:
+            if self.status and self.proc is not None and not self.status.failed_written:
+                code, reason = self.outcome
+                self.status.write("stopped", qemu_pid=self.proc.pid,
+                                  exit_code=code, stop_reason=reason)
+            if self.hooked:
+                _fatal_hooks.remove(self.abort)
+            for signum, handler in self.previous_handlers.items():
+                signal.signal(signum, handler)
+
 
 def get_vm_ip_from_monitor(monitor_port, network_prefix=SLIRP_NETWORK_PREFIX):
     """Detect the actual VM IP from slirp's connection table.
@@ -4143,7 +4688,7 @@ def get_vm_ip_from_serial(serial_log_file, network_prefix=SLIRP_NETWORK_PREFIX):
 def probe_guest_by_ip_sweep(monitor_port, hostfwd_specs, ssh_probe_cmd,
                             network_prefix=SLIRP_NETWORK_PREFIX,
                             start=10, end=254, probe_timeout=2, time_budget=120,
-                            debug=False):
+                            debug=False, check_stop=None):
     """Last-resort brute-force: find a booted-but-unreachable guest by IP sweep.
 
     When the boot-wait loop times out, the VM may actually be up and listening
@@ -4176,6 +4721,8 @@ def probe_guest_by_ip_sweep(monitor_port, hostfwd_specs, ssh_probe_cmd,
     sweep_start = time.time()
     last_cand = None
     for n in range(start, end + 1):
+        if check_stop:
+            check_stop()
         if n in reserved_last:
             continue
         if time.time() - sweep_start >= time_budget:
@@ -4260,6 +4807,8 @@ def sync_vm_time(config, ssh_base_cmd):
                 p.wait(timeout=5)
             except Exception:
                 pass
+        except _AnyvmStopRequest:
+            raise
         except:
             pass
         return "unknown"
@@ -4697,6 +5246,15 @@ def qemu_has_accel(qemu_bin, accel_name):
     return accel_name in _accel_help_cache[qemu_bin]
 
 
+def fail_required_accel(host_arch, guest_arch, tcg_reason=None):
+    guest_arch = guest_arch or "x86_64"
+    if tcg_reason is None:
+        tcg_reason = "no hardware accelerator for {} guests on a {} host".format(
+            guest_arch, host_arch)
+    fatal("--require-accel: host arch {}, guest arch {}: {}. QEMU was not started."
+          .format(host_arch, guest_arch, tcg_reason))
+
+
 def check_qemu_audio_backend(qemu_bin, backend_name):
     """Checks if the QEMU binary supports the specified audio backend."""
     try:
@@ -4804,7 +5362,7 @@ def find_loongarch_firmware(qemu_bin, firmware=None):
 
 
 def ensure_pinned_qemu(arch, qemu_bin, min_version, working_dir, debug=False, bin_name=None,
-                       repo=None, builder_tag=None, force=False, need=None):
+                       repo=None, builder_tag=None, force=False, need=None, offline=False):
     """Returns a qemu-system binary that is at least min_version for arch.
 
     If the system binary is new enough it is returned unchanged. Otherwise,
@@ -4836,6 +5394,9 @@ def ensure_pinned_qemu(arch, qemu_bin, min_version, working_dir, debug=False, bi
 
     need: with force, what the system QEMU lacks, for the log lines (default
     ">= patched").
+
+    offline: require the extracted build to be available locally before
+    selecting it, since a dry run cannot download or extract it.
     """
     asset = PINNED_QEMU_ASSETS.get(arch)
     if not asset:
@@ -4899,6 +5460,9 @@ def ensure_pinned_qemu(arch, qemu_bin, min_version, working_dir, debug=False, bi
 
     pinned = find_extracted()
     if not pinned:
+        if offline:
+            fatal("--dry-run needs locally extracted pinned QEMU for {} in {}.".format(
+                arch, extract_dir))
         if not os.path.isdir(extract_dir):
             os.makedirs(extract_dir)
         tar_path = os.path.join(pin_dir, asset)
@@ -4944,6 +5508,51 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def verify_qcow2(path, checks):
+    hashes = {}
+    size = None
+    for flag, value in checks.items():
+        if flag == "--qcow2-size":
+            try:
+                size = int(value) if re.fullmatch(r"[0-9]+", value) else -1
+            except ValueError:
+                size = -1
+            if size < 0:
+                fatal("{} requires a non-negative integer (bytes), got: {}".format(flag, value))
+        else:
+            digest = hashlib.new(flag[len("--qcow2-"):])
+            digits = digest.digest_size * 2
+            if len(value) != digits or not re.fullmatch(r"[0-9a-fA-F]+", value):
+                fatal("{} requires exactly {} hex characters.".format(flag, digits))
+            hashes[flag] = (digest, value.lower())
+
+    if not path:
+        fatal("{} requires --qcow2.".format(next(iter(checks))))
+    if not os.path.isfile(path):
+        fatal("Specified qcow2 file not found or not a regular file: {}".format(path))
+
+    try:
+        if size is not None:
+            actual_size = os.path.getsize(path)
+            if actual_size != size:
+                fatal("--qcow2-size mismatch: expected {} bytes, actual {} bytes.".format(
+                    size, actual_size))
+        if hashes:
+            # Read the image once even when both digests were requested.
+            with open(path, "rb") as source:
+                for chunk in iter(lambda: source.read(1 << 20), b""):
+                    for digest, _ in hashes.values():
+                        digest.update(chunk)
+    except OSError as exc:
+        fatal("Could not verify --qcow2 file {}: {}".format(path, exc))
+
+    for flag, (digest, expected) in hashes.items():
+        actual = digest.hexdigest()
+        if actual != expected:
+            fatal("{} mismatch: expected {}, actual {}.".format(flag, expected, actual))
+    log("Verified --qcow2 file {!r} ({})".format(path, ", ".join(checks)))
+
+
 # The build stamp of an edk2 aarch64 firmware image, read from its
 # PcdFirmwareVersionString: a UTF-16LE wide string in the uncompressed SEC
 # volume that distros set to their package version -- "2025.11-3ubuntu7"
@@ -4972,7 +5581,7 @@ def aarch64_firmware_build(path):
     return int((m.group(1) + m.group(2)).replace(b"\x00", b""))
 
 
-def ensure_pinned_aarch64_firmware(vm_dir, vm_name, debug=False):
+def ensure_pinned_aarch64_firmware(vm_dir, vm_name, debug=False, offline=False):
     """Returns the path of the pinned aarch64 UEFI CODE image
     (PINNED_AARCH64_FIRMWARE_ASSET), downloading it from the anyvm-org/firmware
     release on first use, or None when it cannot be had. It is kept with the
@@ -4984,7 +5593,11 @@ def ensure_pinned_aarch64_firmware(vm_dir, vm_name, debug=False):
     if os.path.isfile(dest):
         if sha256_file(dest) == PINNED_AARCH64_FIRMWARE_SHA256:
             return dest
-        log("Warning: {} does not match its sha256 pin; downloading it again.".format(dest))
+        if not offline:
+            log("Warning: {} does not match its sha256 pin; downloading it again.".format(dest))
+    if offline:
+        fatal("--dry-run needs verified local aarch64 firmware at {}; "
+              "use --firmware <path> to supply it explicitly.".format(dest))
     if not os.path.isdir(vm_dir):
         os.makedirs(vm_dir)
     # pid-suffixed like ensure_mynfsd: two anyvm processes doing the first
@@ -5029,7 +5642,7 @@ def is_url(value):
     return bool(re.match(r"https?://", value or "", re.I))
 
 
-def fetch_firmware_url(url, vm_dir, vm_name, debug=False):
+def fetch_firmware_url(url, vm_dir, vm_name, debug=False, offline=False):
     """--firmware <URL>: downloads the image once, next to the VM's other
     files, as <vm_name>-firmware-<key>-<file name>, and returns that path.
     The key is derived from the whole URL, so two URLs that end in the same
@@ -5045,6 +5658,9 @@ def fetch_firmware_url(url, vm_dir, vm_name, debug=False):
     if os.path.isfile(dest) and os.path.getsize(dest) > 0:
         debuglog(debug, "--firmware {}: using the copy downloaded earlier, {}".format(url, dest))
         return dest
+    if offline:
+        fatal("--dry-run needs a cached copy of --firmware at {}; "
+              "use --firmware <path> to supply a local file.".format(dest))
     if not os.path.isdir(vm_dir):
         os.makedirs(vm_dir)
     # pid-suffixed like ensure_mynfsd, so concurrent first runs cannot
@@ -5905,6 +6521,8 @@ def sync_nfs(ssh_cmd, vhost, vguest, os_name, sudo_cmd):
                 # Simple string check might be flaky, but good enough for now
                 if vhost + " " in content:
                     need_add = False
+    except _AnyvmStopRequest:
+        raise
     except:
         pass
 
@@ -7797,6 +8415,64 @@ def cmp_version(a, b):
         return -1
     return 0
 
+
+def find_dry_run_image(config, working_dir_os, arch_specified):
+    """Select an extracted release image using only the data and cache trees."""
+    roots = [working_dir_os]
+    os_name = config['os']
+    if config['cachedir']:
+        roots.append(os.path.join(config['cachedir'], os_name))
+    requested_builder = config['builder'].lstrip("v")
+    preferred_builder = requested_builder or DEFAULT_BUILDER_VERSIONS.get(os_name)
+    preferred_arch = config['arch']
+    archs = (preferred_arch, "aarch64", "armv7", "i386", "loongarch64", "riscv64",
+             "s390x", "sparc64", "powerpc64", "powerpc64le", "ppc64", "ppc64le")
+    os_prefix = os_name + "-"
+    release_requested = config['release']
+    candidates = []
+    for root in roots:
+        try:
+            tags = os.listdir(root)
+        except OSError:
+            continue
+        for tag in tags:
+            if not tag.startswith("v") or not tag[1:2].isdigit() or not RELEASE_INDEX_TAG_RE.fullmatch(tag):
+                continue
+            builder = tag[1:]
+            if requested_builder and builder != requested_builder:
+                continue
+            directory = os.path.join(root, tag)
+            try:
+                filenames = os.listdir(directory)
+            except OSError:
+                continue
+            for filename in filenames:
+                if not filename.startswith(os_prefix) or not filename.endswith(".qcow2"):
+                    continue
+                release = filename[len(os_prefix):-len(".qcow2")]
+                arch = next((arch for arch in archs if arch and release.endswith("-" + arch)), "")
+                if arch:
+                    release = release[:-len(arch) - 1]
+                if arch != preferred_arch and (arch or preferred_arch != "aarch64" or arch_specified):
+                    continue
+                if not release or (release_requested and release.lower() != release_requested.lower()):
+                    continue
+                path = os.path.join(directory, filename)
+                if not os.path.isfile(path):
+                    continue
+                base_release = "-" not in release or os_name in ("openeuler", "libernt")
+                priority = (arch == preferred_arch, builder == preferred_builder,
+                            bool(release_requested) or base_release, version_tokens(builder),
+                            version_tokens(release), release == release_requested,
+                            root == working_dir_os, filename)
+                candidates.append((priority, path, builder, release, arch))
+    if not candidates:
+        fatal("--dry-run needs a local qcow2 image for {}. Pass --qcow2 <file> or "
+              "use an already extracted image in --data-dir or --cache-dir.".format(os_name))
+    _, path, builder, release, arch = max(candidates)
+    return path, builder, release, arch
+
+
 def find_latest_release(data, arch, os_name, debug=False):
     """Pick the default release (no --release given) from a builder's
     release list. data is shaped like the GitHub API answer: a list of
@@ -8155,7 +8831,7 @@ def host_cpu_summary():
 
 
 def _dump_boot_debug_snapshot(config, label, serial_log_file, qmon_port, output_dir, vm_name, proc, cmd_list=None,
-                              skip_monitor=False):
+                              skip_monitor=False, check_stop=None):
     """Dump diagnostic info on a boot-wait timeout. All output via debuglog so it only
     fires under --debug. Useful for triaging intermittent CI boot failures.
 
@@ -8262,6 +8938,8 @@ def _dump_boot_debug_snapshot(config, label, serial_log_file, qmon_port, output_
             'info migrate',
         )
         for cmd in qmon_cmds:
+            if check_stop:
+                check_stop()
             try:
                 resp = _qmon_send(qmon_port, cmd, timeout=2.0)
                 debuglog(debug, "qmon> {}\n{}".format(cmd, (resp or "<no response>").strip()))
@@ -8274,6 +8952,8 @@ def _dump_boot_debug_snapshot(config, label, serial_log_file, qmon_port, output_
     if skip_monitor:
         pass
     elif qmon_port and output_dir:
+        if check_stop:
+            check_stop()
         try:
             screenshot_path = os.path.abspath(os.path.join(output_dir, "{}.boot-debug-{}.ppm".format(vm_name, label)))
             resp = _qmon_send(qmon_port, "screendump {}".format(screenshot_path), timeout=5.0)
@@ -8340,6 +9020,22 @@ def detect_host_ssh_port(sshd_config_path="/etc/ssh/sshd_config"):
 
 
 def main():
+    status_holder = []
+    result = 1  # any exception other than SystemExit counts as a failure
+    try:
+        result = _main(status_holder)
+        return result
+    except SystemExit as exit_request:
+        result = exit_request.code
+        raise
+    finally:
+        if status_holder:
+            if result not in (None, 0):
+                status_holder[0].abandoned()
+            status_holder[0].close()
+
+
+def _main(status_holder):
     # Route downloads through any proxy configured in the environment.
     # Done before the internal-mode dispatch because the VNC proxy child
     # process downloads cloudflared through the same helpers.
@@ -8353,7 +9049,9 @@ def main():
             vm_info = sys.argv[4]
             qemu_pid = int(sys.argv[5])
             audio_enabled = sys.argv[6] == '1' if len(sys.argv) > 6 else False
-            qmon_port = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7].isdigit() else None
+            qmon_port = sys.argv[7] if len(sys.argv) > 7 else ""
+            if not qmon_port.startswith("unix:"):
+                qmon_port = int(qmon_port) if qmon_port.isdigit() else None
             error_log_path = sys.argv[8] if len(sys.argv) > 8 else None
             is_console_vnc = sys.argv[9] == '1' if len(sys.argv) > 9 else False
             listen_addr_raw = sys.argv[10] if len(sys.argv) > 10 else '127.0.0.1'
@@ -8412,6 +9110,7 @@ def main():
         'cputype': "",
         'nc': "",
         'sshport': "",
+        'ssh_disabled': False,
         'sshname': "",
         'hostsshport': "",
         'console': False,
@@ -8421,6 +9120,9 @@ def main():
         # that cannot boot under UEFI can undo the OS default.
         'uefi_requested': False,
         'detach': False,
+        'supervise': False,
+        'shutdown_timeout_sec': None,
+        'status_file': None,
         # --attach: operate on an already-running telnet-transport guest
         # instead of booting one; --pull-files selects the tar pull-back action.
         'attach': False,
@@ -8446,19 +9148,25 @@ def main():
         # the profile is resolved.
         'transport': "ssh",
         'qmon': "",
+        'qmon_disabled': False,
+        'qmp': None,
         'disktype': "",
         'public': False,
+        'loopback_only': False,
         'os': "",
         'release': "",
         'arch': "",
         'builder': "",
         'whpx': False,
         'tcg': False,
+        'require_accel': False,
         'serialport': "",
         # QEMU user networking (slirp) IPv6 is disabled by default.
         'enable_ipv6': False,
         'debug': False,
+        'dry_run': False,
         'qcow2': "",
+        'seed': None,
         'cachedir': "",
         'vga': "",
         'resolution': "1280x800",
@@ -8477,12 +9185,16 @@ def main():
         'firmware_vars': ""
     }
 
+    qcow2_checks = {}
     ssh_passthrough = []
+    ssh_name_specified = False
+    host_ssh_port_specified = False
     cpu_specified = False
     mem_user_specified = False
     sync_user_specified = False
     serial_user_specified = False
     vnc_user_specified = False
+    remote_vnc_user_specified = False
     arch_specified = False
     boot_timeout_user_specified = False
 
@@ -8492,8 +9204,6 @@ def main():
 
     if os.environ.get("GOOGLE_CLOUD_SHELL") == "true":
         working_dir = "/tmp/anyvm.org"
-        if not os.path.exists(working_dir):
-            os.makedirs(working_dir)
         config['remote_vnc'] = True
         config['remote_vnc_is_default'] = True
 
@@ -8543,13 +9253,17 @@ def main():
             config['nc'] = args[i+1]
             i += 1
         elif arg in ["--sshport", "--ssh-port"]:
-            config['sshport'] = args[i+1]
+            port_value = args[i+1]
+            config['ssh_disabled'] = port_value.lower() == "off"
+            config['sshport'] = "" if config['ssh_disabled'] else port_value
             i += 1
         elif arg == "--ssh-name":
             config['sshname'] = args[i+1]
+            ssh_name_specified = True
             i += 1
         elif arg == "--host-ssh-port":
             config['hostsshport'] = args[i+1]
+            host_ssh_port_specified = True
             i += 1
         elif arg == "--builder":
             config['builder'] = args[i+1]
@@ -8569,6 +9283,18 @@ def main():
             config['detach'] = True
         elif arg in ["--console", "-c"]:
             config['console'] = True
+        elif arg == "--supervise":
+            config['supervise'] = True
+        elif arg == "--shutdown-timeout-sec":
+            if i + 1 >= len(args) or args[i+1].startswith("--"):
+                fatal("--shutdown-timeout-sec requires a positive integer (seconds).")
+            config['shutdown_timeout_sec'] = args[i+1]
+            i += 1
+        elif arg == "--status-file":
+            if i + 1 >= len(args) or not args[i+1] or args[i+1].startswith("--"):
+                fatal("--status-file requires a file path.")
+            config['status_file'] = args[i+1]
+            i += 1
         elif arg == "-v":
             config['vpaths'].append(args[i+1])
             i += 1
@@ -8576,7 +9302,14 @@ def main():
             config['ports'].append(args[i+1])
             i += 1
         elif arg == "--mon":
+            if i + 1 >= len(args) or args[i+1].startswith("--"):
+                fatal("--mon requires a port, off, or unix:<path>.")
             config['qmon'] = args[i+1]
+            i += 1
+        elif arg == "--qmp":
+            if i + 1 >= len(args) or args[i+1].startswith("--"):
+                fatal("--qmp requires a Unix socket path.")
+            config['qmp'] = args[i+1]
             i += 1
         elif arg == "--vnc":
             config['vnc'] = args[i+1]
@@ -8610,13 +9343,18 @@ def main():
             i += 1
         elif arg == "--debug":
             config['debug'] = True
+        elif arg == "--dry-run":
+            config['dry_run'] = True
         elif arg == "--public":
             config['public'] = True
         elif arg == "--public-vnc":
             config['public_vnc'] = True
         elif arg == "--public-ssh":
             config['public_ssh'] = True
+        elif arg == "--loopback-only":
+            config['loopback_only'] = True
         elif arg == "--remote-vnc":
+            remote_vnc_user_specified = True
             if i + 1 < len(args) and not args[i+1].startswith("-"):
                 val = args[i+1]
                 if val.lower() in ["no", "off", "false", "0"]:
@@ -8635,6 +9373,8 @@ def main():
             config['whpx'] = True
         elif arg == "--tcg":
             config['tcg'] = True
+        elif arg == "--require-accel":
+            config['require_accel'] = True
         elif arg == "--serial":
             config['serialport'] = args[i+1]
             serial_user_specified = True
@@ -8643,6 +9383,16 @@ def main():
             config['enable_ipv6'] = True
         elif arg == "--qcow2":
             config['qcow2'] = args[i+1]
+            i += 1
+        elif arg == "--seed":
+            if i + 1 >= len(args) or not args[i+1] or args[i+1].startswith("--"):
+                fatal("--seed requires a file path.")
+            config['seed'] = args[i+1]
+            i += 1
+        elif arg in ("--qcow2-sha256", "--qcow2-sha512", "--qcow2-size"):
+            if i + 1 >= len(args) or args[i+1].startswith("--"):
+                fatal("{} requires a value.".format(arg))
+            qcow2_checks[arg] = args[i+1]
             i += 1
         elif arg == "--cache-dir":
             config['cachedir'] = os.path.abspath(args[i+1])
@@ -8697,6 +9447,115 @@ def main():
         else:
             log("Warning: Unrecognized argument: {}".format(arg))
         i += 1
+
+    serial_off = config['serialport'].lower() == "off"
+    if config['dry_run'] and config['attach']:
+        fatal("--dry-run conflicts with --attach.")
+    if config['status_file'] is not None and config['attach']:
+        fatal("--status-file conflicts with --attach.")
+    if serial_off:
+        if config['console']:
+            fatal("--serial off conflicts with --console.")
+        if config['vnc'] == "console":
+            fatal("--serial off conflicts with --vnc console.")
+        config['serialport'] = ""
+
+    if config['ssh_disabled']:
+        for flag, enabled in (
+                ("-v", config['vpaths']),
+                ("-- <cmd>", ssh_passthrough),
+                ("--sync-time", config['synctime']),
+                ("--accept-vm-ssh", config['accept_vm_ssh']),
+                ("--ssh-name", ssh_name_specified),
+                ("--host-ssh-port", host_ssh_port_specified),
+                ("--attach", config['attach']),
+                ("--sync", sync_user_specified and config['sync'] != "no")):
+            if enabled:
+                fatal("--ssh-port off conflicts with {}.".format(flag))
+        config['synctime'] = False
+
+    if config['loopback_only']:
+        for public_flag in ("public", "public_ssh", "public_vnc"):
+            if config[public_flag]:
+                fatal("--loopback-only conflicts with --{}.".format(public_flag.replace("_", "-")))
+        if remote_vnc_user_specified and config['remote_vnc'] is not False:
+            fatal("--loopback-only conflicts with --remote-vnc.")
+        if config['remote_vnc_is_default'] and not remote_vnc_user_specified:
+            log("Disabling the Cloud Shell remote VNC default with --loopback-only.")
+        config['remote_vnc'] = False
+        config['remote_vnc_is_default'] = False
+    if config['qmon'].lower() == "off":
+        config['qmon'] = ""
+        config['qmon_disabled'] = True
+    elif config['qmon'].startswith("unix:"):
+        config['qmon'] = "unix:" + validate_unix_socket_path(
+            "--mon", config['qmon'][5:], check_existing=not config['dry_run'])
+    if config['supervise']:
+        for flag, enabled in (
+                ("--detach", config['detach']),
+                ("--console", config['console']),
+                ("-- <cmd>", ssh_passthrough),
+                ("--attach", config['attach']),
+                ("--mon off", config['qmon_disabled'])):
+            if enabled:
+                fatal("--supervise conflicts with {}.".format(flag))
+    shutdown_timeout = config['shutdown_timeout_sec']
+    if shutdown_timeout is not None:
+        if not config['supervise']:
+            fatal("--shutdown-timeout-sec requires --supervise.")
+        try:
+            shutdown_timeout = int(shutdown_timeout) if re.fullmatch(r"[0-9]+", shutdown_timeout) else 0
+        except ValueError:
+            shutdown_timeout = 0
+        if shutdown_timeout <= 0:
+            fatal("--shutdown-timeout-sec requires a positive integer (seconds).")
+        config['shutdown_timeout_sec'] = shutdown_timeout
+    else:
+        config['shutdown_timeout_sec'] = 90
+    if config['qmp'] is not None:
+        config['qmp'] = validate_unix_socket_path("--qmp", config['qmp'],
+                                                check_existing=not config['dry_run'])
+        if (config['qmon'].startswith("unix:") and
+                os.path.realpath(config['qmon'][5:]) == os.path.realpath(config['qmp'])):
+            fatal("--mon and --qmp require different Unix socket paths.")
+    if config['seed'] is not None:
+        config['seed'] = os.path.abspath(config['seed'])
+        if not os.path.isfile(config['seed']):
+            fatal("--seed file does not exist or is not a regular file: {}".format(config['seed']))
+    status = None
+    if config['status_file'] is not None:
+        status_path = os.path.abspath(config['status_file'])
+        if not os.path.isdir(os.path.dirname(status_path)):
+            fatal("--status-file parent directory does not exist: {}".format(
+                os.path.dirname(status_path)))
+        try:
+            mode = os.lstat(status_path).st_mode
+        except OSError:
+            pass
+        else:
+            if stat.S_ISDIR(mode):
+                fatal("--status-file must not be a directory: {}".format(status_path))
+            if not (stat.S_ISREG(mode) or stat.S_ISLNK(mode)):
+                fatal("--status-file must be a regular file or symlink: {}".format(status_path))
+        config['status_file'] = status_path
+        if not config['dry_run']:
+            for flag, other_path in (
+                    ("--mon", config['qmon'][5:] if config['qmon'].startswith("unix:") else None),
+                    ("--qmp", config['qmp']),
+                    ("--qcow2", config['qcow2']),
+                    ("--seed", config['seed']),
+                    ("--firmware", config['firmware']),
+                    ("--firmware-vars", config['firmware_vars']),
+                    ("--remote-vnc-link-file", config['remote_vnc_link_file'])):
+                require_distinct_status_path(status_path, other_path, flag)
+            protect_cached_status_path(status_path, config, working_dir)
+            status = _QemuStatus(config)
+            status_holder.append(status)
+            status.starting()
+    if config['require_accel'] and config['tcg']:
+        fatal("--require-accel conflicts with --tcg.")
+    if qcow2_checks:
+        verify_qcow2(config['qcow2'], qcow2_checks)
 
     if config['debug']:
         debuglog(True, "Debug logging enabled")
@@ -8881,6 +9740,14 @@ def main():
         config['arch'] = ""
         debuglog(config['debug'], "redox: defaulting arch to x86_64 (only arch published)")
 
+    if config['seed'] and config['arch'] == "armv7":
+        fatal("--seed is not supported on armv7")
+
+    # These machine branches always use TCG, so no image or QEMU probe is
+    # needed to know their final accelerator.
+    if config['require_accel'] and config['arch'] in ("riscv64", "sparc64", "armv7", "loongarch64"):
+        fail_required_accel(host_arch, config['arch'])
+
     # RISC OS is Linux x86_64 only, and it is worth saying so HERE rather than
     # letting the generic path discover it: no released QEMU can boot RISC OS
     # on a raspi machine, so the guest depends on the patched build that
@@ -8898,6 +9765,16 @@ def main():
                   "system fallback. See https://anyvm.org/docs/guests.html#riscos"
                   .format(platform.system(), platform.machine()))
 
+    working_dir_os = os.path.join(working_dir, config['os'])
+    dry_run_image = None
+    if config['dry_run']:
+        if config['qcow2']:
+            if not os.path.isfile(config['qcow2']):
+                fatal("Specified qcow2 file not found: {}".format(config['qcow2']))
+        else:
+            dry_run_image, config['builder'], config['release'], config['arch'] = find_dry_run_image(
+                config, working_dir_os, arch_specified)
+
     # Fail fast when host dependencies are missing: this runs BEFORE any
     # image download (images are multi-GB), so the user gets the install
     # command instead of a wasted download. The qemu-system check is skipped
@@ -8910,9 +9787,11 @@ def main():
         early_bin_name = qemu_binary_name(config['arch'])
         if not find_qemu(early_bin_name):
             missing_deps.append(qemu_missing_label(config['arch'], early_bin_name))
-    for dep_tool in ("ssh", "zstd"):
-        if not shutil.which(dep_tool):
-            missing_deps.append(dep_tool)
+    if not config['dry_run']:
+        if not config['ssh_disabled'] and not shutil.which("ssh"):
+            missing_deps.append("ssh")
+        if not config['qcow2'] and not shutil.which("zstd"):
+            missing_deps.append("zstd")
     if missing_deps:
         fatal("Required tool(s) not found (searched PATH and common"
               " install locations): {}\n{}".format(
@@ -9056,8 +9935,7 @@ def main():
     else:
         builder_repo = brepo
         release_repo_candidates = [brepo]
-    working_dir_os = os.path.join(working_dir, config['os'])
-    if not os.path.exists(working_dir_os):
+    if not config['dry_run'] and not os.path.exists(working_dir_os):
         os.makedirs(working_dir_os)
 
     # Fetch release info
@@ -9134,7 +10012,7 @@ def main():
     # to the built-in per-(os,arch,release) logic below.
     guest_profile = None
 
-    if not config['qcow2']:
+    if not config['qcow2'] and not config['dry_run']:
         search_builder = config['builder']
         search_repo = builder_repo
         is_default = False
@@ -9301,6 +10179,21 @@ def main():
         vm_name = "{}-custom".format(config['os'])
         hostid_file = None
         vmpub_file = None
+        log("Using local qcow2: " + qcow_name)
+    elif config['dry_run']:
+        qcow_name = dry_run_image
+        output_dir = os.path.join(working_dir_os, "v" + config['builder'])
+        vm_name = os.path.basename(qcow_name)[:-len(".qcow2")]
+        hostid_file = vmpub_file = None
+        profile_file = os.path.join(output_dir, vm_name + ".profile.json")
+        if not os.path.isfile(profile_file):
+            profile_file = os.path.join(os.path.dirname(qcow_name), vm_name + ".profile.json")
+        if os.path.isfile(profile_file):
+            guest_profile = load_guest_profile(profile_file, config['debug'])
+        if config['os'] == "freebsd" and config['useefi'] and not config['uefi_requested']:
+            major = freebsd_release_major(config['release'])
+            if major is not None and major < 12:
+                config['useefi'] = False
         log("Using local qcow2: " + qcow_name)
     else:
         if not zst_link:
@@ -9649,9 +10542,12 @@ def main():
             vm_name += "-" + config['arch']
 
         hostid_url = "https://github.com/{}/releases/download/v{}/{}-host.id_rsa".format(builder_repo, config['builder'], vm_name)
-        hostid_file = os.path.join(output_dir, hostid_url.split('/')[-1])
-        
-        if not os.path.exists(hostid_file):
+        hostid_file = (os.path.join(output_dir, hostid_url.split('/')[-1])
+                       if not config['ssh_disabled'] else None)
+        # protect_cached_status_path() already refused a --status-file at
+        # this key and the public key below, before the first status write.
+
+        if hostid_file and not os.path.exists(hostid_file):
             if config.get('cachedir'):
                 rel_path = os.path.relpath(output_dir, working_dir)
                 cache_output_dir = os.path.join(config['cachedir'], rel_path)
@@ -9668,7 +10564,7 @@ def main():
             else:
                 download_file(hostid_url, hostid_file, config['debug'])
         
-        if os.path.exists(hostid_file):
+        if hostid_file and os.path.exists(hostid_file):
             if IS_WINDOWS:
                 tighten_windows_permissions(hostid_file)
             else:
@@ -9693,8 +10589,9 @@ def main():
                           "(wsl --terminate <distro>).".format(hostid_file, bad_mode))
 
         vmpub_url = "https://github.com/{}/releases/download/v{}/{}-id_rsa.pub".format(builder_repo, config['builder'], vm_name)
-        vmpub_file = os.path.join(output_dir, vmpub_url.split('/')[-1])
-        if not os.path.exists(vmpub_file):
+        vmpub_file = (os.path.join(output_dir, vmpub_url.split('/')[-1])
+                      if not config['ssh_disabled'] else None)
+        if vmpub_file and not os.path.exists(vmpub_file):
             if config.get('cachedir'):
                 rel_path = os.path.relpath(output_dir, working_dir)
                 cache_output_dir = os.path.join(config['cachedir'], rel_path)
@@ -9769,11 +10666,23 @@ def main():
     # No releases/latest fallback: that is a moving target which can hand a
     # guest firmware built for a different image (and it races a freshly-cut
     # tag, whose assets appear only after its upload jobs finish).
+    def dry_run_asset(path, asset):
+        if os.path.isfile(path):
+            return path
+        if config['cachedir']:
+            cached = os.path.join(config['cachedir'],
+                                  os.path.relpath(output_dir, working_dir), asset)
+            if os.path.isfile(cached):
+                return cached
+        fatal("--dry-run needs the local launch asset {}.".format(path))
+
     # RISC OS: the ROM the raspi machine boots, from the builder release.
     riscos_rom_file = None
     if config['arch'] == "armv7":
         riscos_rom_file = os.path.join(output_dir, RISCOS_ROM_ASSET)
-        if not os.path.exists(riscos_rom_file):
+        if config['dry_run']:
+            riscos_rom_file = dry_run_asset(riscos_rom_file, RISCOS_ROM_ASSET)
+        elif not os.path.exists(riscos_rom_file):
             if not config['builder']:
                 fatal("RISC OS needs {} from its builder release, but no "
                       "builder version was resolved (pass --builder).".format(
@@ -9802,7 +10711,9 @@ def main():
     sparc64_bios_file = None
     if config['os'] == "openbsd" and config['arch'] == "sparc64":
         sparc64_bios_file = os.path.join(output_dir, OPENBIOS_SPARC64_ASSET)
-        if not os.path.exists(sparc64_bios_file):
+        if config['dry_run']:
+            sparc64_bios_file = dry_run_asset(sparc64_bios_file, OPENBIOS_SPARC64_ASSET)
+        elif not os.path.exists(sparc64_bios_file):
             if not config['builder']:
                 fatal("OpenBSD sparc64 needs {} from its builder release, but "
                       "no builder version was resolved (pass --builder).".format(
@@ -9844,7 +10755,9 @@ def main():
                   "kernel_asset/kernel_append -- the builder release is "
                   "malformed; re-check {}.profile.json".format(vm_name))
         microvm_kernel_file = os.path.join(output_dir, kernel_asset)
-        if not os.path.exists(microvm_kernel_file):
+        if config['dry_run']:
+            microvm_kernel_file = dry_run_asset(microvm_kernel_file, kernel_asset)
+        elif not os.path.exists(microvm_kernel_file):
             if not config['builder']:
                 fatal("{} needs {} from its builder release, but no builder "
                       "version was resolved (pass --builder).".format(
@@ -9874,60 +10787,64 @@ def main():
     vm_user = "user" if config['os'] == "haiku" else "root"
 
     # Ports
-    if not config['sshport']:
-        config['sshport'] = get_free_port()
+    if not config['ssh_disabled']:
         if not config['sshport']:
-            fatal("No free port")
+            config['sshport'] = get_free_port()
+            if not config['sshport']:
+                fatal("No free port")
 
-    if config['public'] or config['public_ssh']:
-        ssh_addr = ""
-        ssh_extra_addrs = []
-    else:
-        ssh_addr = "127.0.0.1"
-        ssh_extra_addrs = get_private_ips()
-        debuglog(config['debug'], "Private IPs for SSH: {}".format(ssh_extra_addrs if ssh_extra_addrs else "(none)"))
+        if config['public'] or config['public_ssh']:
+            ssh_addr = ""
+            ssh_extra_addrs = []
+        else:
+            ssh_addr = "127.0.0.1"
+            ssh_extra_addrs = [] if config['loopback_only'] else get_private_ips(not config['dry_run'])
+            debuglog(config['debug'], "Private IPs for SSH: {}".format(ssh_extra_addrs if ssh_extra_addrs else "(none)"))
 
     if config['public']:
         p_addr = ""
         p_extra_addrs = []
     else:
         p_addr = "127.0.0.1"
-        p_extra_addrs = get_private_ips()
+        p_extra_addrs = [] if config['loopback_only'] else get_private_ips(not config['dry_run'])
         debuglog(config['debug'], "Private IPs for port mappings: {}".format(p_extra_addrs if p_extra_addrs else "(none)"))
 
-    # Ensure serial port is allocated for background logging and VNC console
-    if not config['serialport']:
-        serial_port = get_free_port(start=7000, end=9000)
-        if not serial_port:
-            fatal("No free serial ports available")
-        config['serialport'] = str(serial_port)
-
-    if serial_user_specified:
-        serial_bind_addr = "0.0.0.0" if config['public'] else "127.0.0.1"
-    else:
-        serial_bind_addr = "127.0.0.1"
-
-    # Always prepare serial log file
+    # Boot diagnostics and guest IP detection both read the serial log.
     serial_log_file = os.path.join(output_dir, "{}.serial.log".format(vm_name))
-    if os.path.exists(serial_log_file):
+    if config['status_file'] and not config['dry_run']:
+        require_distinct_status_path(config['status_file'], qcow_name, "the VM image")
+        require_distinct_status_path(config['status_file'], serial_log_file, "the serial log")
+    serial_chardev_id = "serial0"
+    if serial_off:
+        serial_chardev_def = "file,id={},path={}".format(
+            serial_chardev_id, serial_log_file.replace(",", ",,"))
+    else:
+        if not config['serialport']:
+            serial_port = get_free_port(start=7000, end=9000)
+            if not serial_port:
+                fatal("No free serial ports available")
+            config['serialport'] = str(serial_port)
+
+        serial_bind_addr = "0.0.0.0" if serial_user_specified and config['public'] else "127.0.0.1"
+        serial_chardev_def = "socket,id={},host={},port={},server=on,wait=off,logfile={}".format(
+            serial_chardev_id, serial_bind_addr, config['serialport'], serial_log_file)
+
+    if not config['dry_run'] and os.path.exists(serial_log_file):
         try:
             os.remove(serial_log_file)
         except:
             pass
-    
-    serial_chardev_id = "serial0"
-    serial_chardev_def = "socket,id={},host={},port={},server=on,wait=off,logfile={}".format(
-        serial_chardev_id, serial_bind_addr, config['serialport'], serial_log_file)
     
     # Default to using this log-enabled chardev
     serial_arg = "chardev:{}".format(serial_chardev_id)
 
     if config['console']:
         # For foreground console mode, prioritize stdio interaction
-        serial_arg = "mon:stdio"
+        serial_arg = "stdio" if config['qmon_disabled'] else "mon:stdio"
     
     debuglog(config['debug'], "Serial console logging to: " + serial_log_file)
-    debuglog(config['debug'], "Serial console listening on {}:{} (tcp)".format(serial_bind_addr, config['serialport']))
+    if not serial_off:
+        debuglog(config['debug'], "Serial console listening on {}:{} (tcp)".format(serial_bind_addr, config['serialport']))
 
     # QEMU Construction
     bin_name = qemu_binary_name(config['arch'])
@@ -9965,18 +10882,18 @@ def main():
             and (config['release'] or "").startswith("26.")):
         qemu_bin = ensure_pinned_qemu("riscv64", qemu_bin, (9, 1), working_dir, config['debug'],
                                       repo=builder_repo,
-                                      builder_tag=config.get('builder'))
+                                      builder_tag=config.get('builder'), offline=config['dry_run'])
     elif config['arch'] == "s390x" and host_arch != "s390x":
         qemu_bin = ensure_pinned_qemu("s390x", qemu_bin, (10, 0), working_dir, config['debug'],
                                       repo=builder_repo,
-                                      builder_tag=config.get('builder'))
+                                      builder_tag=config.get('builder'), offline=config['dry_run'])
     elif (config['arch'] in ("powerpc64", "powerpc64le", "ppc64", "ppc64le")
             and config['os'] == "ubuntu"
             and host_arch not in ("ppc64", "ppc64le", "powerpc64", "powerpc64le")):
         qemu_bin = ensure_pinned_qemu("ppc64le", qemu_bin, (10, 0), working_dir,
                                       config['debug'], bin_name="qemu-system-ppc64",
                                       repo=builder_repo,
-                                      builder_tag=config.get('builder'))
+                                      builder_tag=config.get('builder'), offline=config['dry_run'])
     elif config['arch'] == "loongarch64" and host_arch != "loongarch64":
         # The loongarch virt machine needs the bundled EDK2 LoongArch
         # firmware (edk2-loongarch64-code.fd), which QEMU only ships since
@@ -9994,7 +10911,8 @@ def main():
                                       repo=builder_repo,
                                       builder_tag=config.get('builder'),
                                       force=no_fw,
-                                      need="a QEMU that bundles edk2-loongarch64-code.fd")
+                                      need="a QEMU that bundles edk2-loongarch64-code.fd",
+                                      offline=config['dry_run'])
     elif config['arch'] == "sparc64" and host_arch != "sparc64":
         # sun4u's sabre PCI host bridge has a single-slot IRQ-dispatch bug
         # in EVERY upstream QEMU (the PCI-INO branch clobbers an outstanding
@@ -10015,7 +10933,7 @@ def main():
         qemu_bin = ensure_pinned_qemu("sparc64", qemu_bin, (0, 0),
                                       working_dir, config['debug'], force=True,
                                       repo=builder_repo,
-                                      builder_tag=config.get('builder'))
+                                      builder_tag=config.get('builder'), offline=config['dry_run'])
     elif config['arch'] == "armv7":
         # Forced, and for a stronger reason than any pin above: no released
         # QEMU can boot RISC OS on a raspi machine at all, so a newer stock
@@ -10027,7 +10945,7 @@ def main():
                                       working_dir, config['debug'], force=True,
                                       bin_name="qemu-system-arm",
                                       repo=builder_repo,
-                                      builder_tag=config.get('builder'))
+                                      builder_tag=config.get('builder'), offline=config['dry_run'])
 
     if not qemu_bin:
         fatal("QEMU binary {} not found (searched PATH and common "
@@ -10117,27 +11035,37 @@ def main():
             if not openbsd_aarch64_has_fb:
                 auto_reason = "non-x86 arch ({})".format(bin_name)
              
-    if auto_reason:
+    if auto_reason and serial_off:
+        config['vnc'] = "off"
+        log("Serial web console is unavailable with --serial off ({})".format(auto_reason))
+    elif auto_reason:
          debuglog(config['debug'], "Auto-enabling VNC Console: " + auto_reason)
          config['vnc'] = 'console'
          is_vnc_console = True
          
          # If we previously defaulted to stdio, we must switch back to the log-enabled chardev for VNC compatibility
-         if serial_arg == "mon:stdio":
+         if serial_arg in ("mon:stdio", "stdio"):
               serial_arg = "chardev:{}".format(serial_chardev_id)
               debuglog(config['debug'], "Switched serial back to chardev for VNC Console compatibility: " + serial_arg)
     
     # Acceleration determination
     accel = "tcg"
+    tcg_reason = None
     if config['arch'] == "aarch64":
         if host_arch == "aarch64":
             if os.path.exists("/dev/kvm"):
                 if os.access("/dev/kvm", os.R_OK | os.W_OK):
                     accel = "kvm"
                 else:
+                    tcg_reason = "/dev/kvm exists but is not writable"
                     log("Warning: /dev/kvm exists but is not writable. Falling back to TCG.")
-            elif platform.system() == "Darwin" and hvf_supported():
-                accel = "hvf"
+            elif platform.system() == "Darwin":
+                if hvf_supported():
+                    accel = "hvf"
+                else:
+                    tcg_reason = "HVF is unavailable"
+            else:
+                tcg_reason = "/dev/kvm is unavailable"
     elif config['arch'] == "riscv64":
         accel = "tcg"
     elif config['arch'] == "sparc64":
@@ -10158,14 +11086,22 @@ def main():
                 if os.access("/dev/kvm", os.R_OK | os.W_OK):
                     accel = "kvm"
                 else:
+                    tcg_reason = "/dev/kvm exists but is not writable"
                     log("Warning: /dev/kvm exists but is not writable. Falling back to TCG.")
+            else:
+                tcg_reason = "/dev/kvm is unavailable"
     elif config['arch'] in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
         # KVM-HV / KVM-PR is only available when the host is also ppc64
         # (real POWER8/9 hardware). On an amd64 / aarch64 host we must use
         # TCG: pseries,accel=kvm on a non-ppc host would fail at launch.
         if host_arch in ["ppc64", "ppc64le", "powerpc64", "powerpc64le"]:
-            if os.path.exists("/dev/kvm") and os.access("/dev/kvm", os.R_OK | os.W_OK):
-                accel = "kvm"
+            if os.path.exists("/dev/kvm"):
+                if os.access("/dev/kvm", os.R_OK | os.W_OK):
+                    accel = "kvm"
+                else:
+                    tcg_reason = "/dev/kvm exists but is not writable"
+            else:
+                tcg_reason = "/dev/kvm is unavailable"
     else: # x86_64
         if host_arch in ["x86_64", "amd64"]:
             if IS_WINDOWS:
@@ -10180,6 +11116,7 @@ def main():
                     # 29258342415: every ghostbsd sync variant failed this
                     # way while all other OSes passed under WHPX. Keep TCG;
                     # --whpx above still forces it for experiments.
+                    tcg_reason = "WHPX aborts on GhostBSD's SSE MMIO access"
                     debuglog(config['debug'], "GhostBSD: keeping TCG (QEMU WHPX aborts on its SSE MMIO access; pass --whpx to force)")
                 elif guest_profile and guest_profile.get('machine_type') == "microvm":
                     # microvm guests are TCG-only on Windows. Under WHPX the
@@ -10196,6 +11133,7 @@ def main():
                     # TCG is genuinely fine for this guest -- boot-to-ssh
                     # measured at 23 s on Windows -- so fall back rather than
                     # refuse. --whpx above still forces it for experiments.
+                    tcg_reason = "WHPX presents no virtio-mmio devices to microvm guests"
                     log("microvm guest on Windows: using TCG (WHPX presents no "
                         "virtio-mmio devices to it, so the guest would never "
                         "find its root disk; pass --whpx to override)")
@@ -10207,16 +11145,23 @@ def main():
                     # needed to skip this probe.
                     accel = "whpx"
                     debuglog(config['debug'], "WHPX available: enabling hardware acceleration by default (pass --tcg to force software emulation)")
+                elif not config['tcg']:
+                    tcg_reason = "WHPX is unavailable"
             elif os.path.exists("/dev/kvm"):
                 if os.access("/dev/kvm", os.R_OK | os.W_OK):
                     accel = "kvm"
                 else:
+                    tcg_reason = "/dev/kvm exists but is not writable"
                     log("Warning: /dev/kvm exists but is not writable. Falling back to TCG.")
-            elif platform.system() == "Darwin" and hvf_supported():
-                if config['os'] != "haiku":
-                    accel = "tcg"
+            elif platform.system() == "Darwin":
+                if not hvf_supported():
+                    tcg_reason = "HVF is unavailable"
+                elif config['os'] != "haiku":
+                    tcg_reason = "HVF is disabled on macOS for x86 guests other than Haiku"
                 else:
                     accel = "hvf"
+            else:
+                tcg_reason = "/dev/kvm is unavailable"
 
     # Force pure software emulation (TCG) when requested (--tcg). Generic --
     # applies to any guest; useful when hardware acceleration is unavailable or
@@ -10230,6 +11175,7 @@ def main():
     # cross-vendor; if you must run one of those on a mismatched CPU, pass --tcg.)
     if config['tcg'] and accel != "tcg":
         debuglog(config['debug'], "Forcing TCG software emulation (--tcg); ignoring KVM/HVF/WHPX")
+        tcg_reason = "software emulation requested with --tcg"
         accel = "tcg"
 
     # RHEL 10 rebuilds cannot run under WHPX on a NESTED host, at any CPU
@@ -10268,6 +11214,8 @@ def main():
             and not config['cputype']):
         _nested, _evidence = windows_host_is_virtual()
         if _nested:
+            tcg_reason = ("nested WHPX cannot expose the x86-64-v3 CPU features "
+                          "required by {}".format(config['os']))
             accel = "tcg"
             # TCG is 10-50x slower, so the default 600s window is not enough
             # for a full RHEL boot. 1800s is the same allowance the
@@ -10303,8 +11251,9 @@ def main():
                 os.path.basename(qemu_bin), accel, os.path.basename(alt_bin)))
             qemu_bin = alt_bin
         else:
-            log("Warning: QEMU {} was built without the {} accelerator; falling back to TCG.".format(
-                os.path.basename(qemu_bin), accel))
+            tcg_reason = "QEMU {} was built without the {} accelerator".format(
+                os.path.basename(qemu_bin), accel)
+            log("Warning: {}; falling back to TCG.".format(tcg_reason))
             accel = "tcg"
 
     # LiberNT x86_64 under a KVM that is itself a guest of Hyper-V on an AMD
@@ -10335,6 +11284,11 @@ def main():
         accel, config['os'], config['arch'], config['cputype'])
     if _libernt_accel_msg:
         log(_libernt_accel_msg)
+        if accel == "tcg":
+            tcg_reason = "KVM nested under Hyper-V on AMD corrupts LiberNT's IRQL"
+
+    if config['require_accel'] and accel == "tcg":
+        fail_required_accel(host_arch, config['arch'], tcg_reason)
 
     # CPU optimization for TCG
     if not cpu_specified and accel == "tcg":
@@ -10560,17 +11514,19 @@ def main():
     # config['sshport'] to 23 (so `ssh <port>`-style aliases and the boot
     # wait all reach the same place) and, when 9p sync is active, pin a
     # second forward to 564.
-    ctl_guest_port = "23" if config.get('transport') == "telnet" else "22"
-    netdev_args += ",hostfwd=tcp:{}:{}-:{}".format(ssh_addr, config['sshport'], ctl_guest_port)
-    hostfwd_specs.append(("tcp", ssh_addr, str(config['sshport']), ctl_guest_port))
-    for extra_addr in ssh_extra_addrs:
-        if is_port_available(extra_addr, int(config['sshport'])):
-            netdev_args += ",hostfwd=tcp:{}:{}-:{}".format(extra_addr, config['sshport'], ctl_guest_port)
-            hostfwd_specs.append(("tcp", extra_addr, str(config['sshport']), ctl_guest_port))
-            debuglog(config['debug'], "hostfwd: CTL {}:{} -> :{} OK".format(extra_addr, config['sshport'], ctl_guest_port))
-        else:
-            debuglog(config['debug'], "hostfwd: CTL {}:{} -> :{} SKIPPED (port in use)".format(extra_addr, config['sshport'], ctl_guest_port))
-    if config.get('transport') == "telnet" and config.get('sync') == "9p":
+    if not config['ssh_disabled']:
+        ctl_guest_port = "23" if config.get('transport') == "telnet" else "22"
+        netdev_args += ",hostfwd=tcp:{}:{}-:{}".format(ssh_addr, config['sshport'], ctl_guest_port)
+        hostfwd_specs.append(("tcp", ssh_addr, str(config['sshport']), ctl_guest_port))
+        for extra_addr in ssh_extra_addrs:
+            if is_port_available(extra_addr, int(config['sshport'])):
+                netdev_args += ",hostfwd=tcp:{}:{}-:{}".format(extra_addr, config['sshport'], ctl_guest_port)
+                hostfwd_specs.append(("tcp", extra_addr, str(config['sshport']), ctl_guest_port))
+                debuglog(config['debug'], "hostfwd: CTL {}:{} -> :{} OK".format(extra_addr, config['sshport'], ctl_guest_port))
+            else:
+                debuglog(config['debug'], "hostfwd: CTL {}:{} -> :{} SKIPPED (port in use)".format(extra_addr, config['sshport'], ctl_guest_port))
+    if (not config['ssh_disabled'] and config.get('transport') == "telnet"
+            and config.get('sync') == "9p"):
         # An explicit --p9-port pins the forward so a LATER process can find
         # it: `--attach --pull-files` has to reopen the same 9P channel to
         # copy the guest's work tree back, and a random port would be
@@ -10633,6 +11589,13 @@ def main():
         or config['arch'] in ("powerpc64", "powerpc64le", "ppc64", "ppc64le")
         or config.get('useefi')
     )
+    seed_file_opts = None
+    if config['seed']:
+        seed_file_opts = "file={},format=raw".format(config['seed'].replace(",", ",,"))
+        seed_device_drive = seed_file_opts + ",if=none,id=seed0,readonly=on"
+        # The root disk is primary master; QEMU's default CD-ROM can use
+        # secondary master, so attach the seed as primary slave.
+        seed_ide_drive = seed_file_opts + ",if=ide,index=1,media=cdrom,readonly=on"
     if guest_profile and guest_profile.get('machine_type') == "microvm":
         # microvm has no PCI bus: attach the disk on the MMIO virtio
         # transport (virtio-blk-device), same as the netbsd riscv64 branch
@@ -10642,6 +11605,9 @@ def main():
             "-drive", "file={},format=qcow2,if=none,id=disk0,discard=unmap,detect-zeroes=unmap".format(qcow_name),
             "-device", "virtio-blk-device,drive=disk0"
         ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_device_drive,
+                              "-device", "virtio-blk-device,drive=seed0"])
     elif disk_if == "sata":
         # AHCI controller + ide-hd, matching how illumos images are built
         # (libvirt <target bus='sata'>). The i440fx 'pc' machine already
@@ -10654,6 +11620,9 @@ def main():
             "-device", "ich9-ahci,id=ahci0",
             "-device", "ide-hd,bus=ahci0.0,drive=disk0"
         ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_device_drive + ",media=cdrom",
+                              "-device", "ide-cd,bus=ahci0.1,drive=seed0"])
     elif disk_if == "nvme":
         # NVMe (libernt aarch64, conf VM_DISK=nvme). QEMU has no if=nvme
         # shortcut, so it is always -drive + -device; the nvme device
@@ -10664,11 +11633,17 @@ def main():
             "-device", "nvme,drive=disk0,serial=anyvm-disk0{}".format(
                 ",bootindex=0" if needs_bootindex_disk else "")
         ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_device_drive,
+                              "-device", "nvme,drive=seed0,serial=anyvm-seed0"])
     elif disk_if == "virtio" and needs_bootindex_disk:
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if=none,id=disk0,discard=unmap,detect-zeroes=unmap".format(qcow_name),
             "-device", "virtio-blk-pci,drive=disk0,bootindex=0"
         ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_device_drive,
+                              "-device", "virtio-blk-pci,drive=seed0"])
     elif config['os'] == "netbsd" and config['arch'] == "riscv64":
         # NetBSD/riscv GENERIC64 has no PCI virtio driver -- a virtio-blk-pci
         # enumerates "not configured", so the kernel finds no root and hangs at
@@ -10679,6 +11654,9 @@ def main():
             "-drive", "file={},format=qcow2,if=none,id=disk0,discard=unmap,detect-zeroes=unmap".format(qcow_name),
             "-device", "virtio-blk-device,drive=disk0"
         ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_device_drive,
+                              "-device", "virtio-blk-device,drive=seed0"])
     elif config['arch'] == "armv7":
         # RISC OS on raspi2b boots off the SD interface -- the board has no
         # disk controller and no PCI bus to put one on, and SDFS is what the
@@ -10703,6 +11681,8 @@ def main():
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if=ide,index=0".format(qcow_name)
         ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_ide_drive])
     else:
         # Redox 0.9.0's IDE driver gives every polled ATA command a hard-coded
         # 1 s (redox-os/drivers storage/ided/src/ide.rs: `static TIMEOUT:
@@ -10727,6 +11707,16 @@ def main():
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if={},discard=unmap,detect-zeroes=unmap{}".format(qcow_name, disk_if, drive_extra)
         ])
+        if seed_file_opts:
+            if disk_if == "virtio":
+                seed_drive = seed_file_opts + ",if=virtio,readonly=on"
+            elif disk_if == "ide":
+                seed_drive = seed_ide_drive
+            elif disk_if == "scsi":
+                seed_drive = seed_file_opts + ",if=scsi,media=cdrom,readonly=on"
+            else:
+                fatal("--seed is not supported with disk interface '{}'.".format(disk_if))
+            args_qemu.extend(["-drive", seed_drive])
 
     rtc_base = "utc"
     # ReactOS (and its fork LiberNT) is an NT reimplementation and follows the
@@ -10947,12 +11937,15 @@ def main():
     # --firmware also takes an http(s) URL: fetch it once here, into the VM's
     # own directory, so every arch branch below sees a local path.
     if is_url(config['firmware']):
-        config['firmware'] = fetch_firmware_url(config['firmware'], output_dir, vm_name, config['debug'])
+        config['firmware'] = fetch_firmware_url(config['firmware'], output_dir, vm_name,
+                                               config['debug'], offline=config['dry_run'])
 
     # Platform specific args
+    firmware_paths = []
     if config['arch'] == "aarch64":
         efi_path = os.path.join(output_dir, vm_name + "-QEMU_EFI.fd")
         vars_path = os.path.join(output_dir, vm_name + "-QEMU_EFI_VARS.fd")
+        firmware_paths.extend((efi_path, vars_path))
 
         # Locate the CODE firmware once (also used to find the VARS template).
         # Search next to the QEMU binary first so a relocated, no-root install
@@ -10990,7 +11983,8 @@ def main():
         if efi_src and not config['firmware']:
             fw_build = aarch64_firmware_build(efi_src)
             if fw_build is not None and fw_build >= FIRST_BAD_AARCH64_FIRMWARE_BUILD:
-                pinned_fw = ensure_pinned_aarch64_firmware(output_dir, vm_name, config['debug'])
+                pinned_fw = ensure_pinned_aarch64_firmware(output_dir, vm_name, config['debug'],
+                                                             offline=config['dry_run'])
                 if pinned_fw:
                     log("Using anyvm's pinned aarch64 UEFI firmware {}: {} is an edk2 "
                         "{}.{:02d} build; builds from 2025.08 on hang under -cpu max "
@@ -11011,21 +12005,23 @@ def main():
                       "QEMU_EFI.fd). Install it or pass --firmware <path>.")
             debuglog(config['debug'], "Found Aarch64 EFI firmware: {}".format(efi_src))
             # ARM virt pflash is a fixed 64MB; pad the firmware into it.
-            create_sized_file(efi_path, 64)
-            copy_content_to_file(efi_src, efi_path)
-        elif efi_src and not padded_copy_matches(efi_path, efi_src):
+            if not config['dry_run']:
+                create_sized_file(efi_path, 64)
+                copy_content_to_file(efi_src, efi_path)
+        elif not config['dry_run'] and efi_src and not padded_copy_matches(efi_path, efi_src):
             # The per-VM copy outlives runs; refresh it when the source
             # firmware changed (host upgrade, or the swap above kicking in).
             debuglog(config['debug'], "Refreshing {} from {}".format(efi_path, efi_src))
             create_sized_file(efi_path, 64)
             copy_content_to_file(efi_src, efi_path)
 
-        if config['snapshot'] and os.path.exists(vars_path):
+        if not config['dry_run'] and config['snapshot'] and os.path.exists(vars_path):
             try: os.remove(vars_path)
             except OSError: pass
 
-        if not os.path.exists(vars_path):
-            create_sized_file(vars_path, 64)
+        if not os.path.exists(vars_path) or (config['dry_run'] and config['snapshot']):
+            if not config['dry_run']:
+                create_sized_file(vars_path, 64)
             # Prefer the matching VARS template (auto-detected next to the CODE
             # firmware) so any preset variables are present; --firmware-vars
             # overrides. A blank 64MB store is the last-resort fallback.
@@ -11051,7 +12047,8 @@ def main():
                         break
             if vars_src:
                 debuglog(config['debug'], "Aarch64 VARS template: {}".format(vars_src))
-                copy_content_to_file(vars_src, vars_path)
+                if not config['dry_run']:
+                    copy_content_to_file(vars_src, vars_path)
 
         if config['cputype']:
             cpu = config['cputype']
@@ -11272,21 +12269,23 @@ def main():
             # firmware images into that size (same scheme as aarch64).
             efi_path = os.path.join(output_dir, vm_name + "-RISCV_VIRT_CODE.fd")
             vars_path = os.path.join(output_dir, vm_name + "-RISCV_VIRT_VARS.fd")
-            if not os.path.exists(efi_path):
+            firmware_paths.extend((efi_path, vars_path))
+            if not config['dry_run'] and not os.path.exists(efi_path):
                 create_sized_file(efi_path, 32)
                 copy_content_to_file(code_src, efi_path)
-            if config['snapshot'] and os.path.exists(vars_path):
-                try: os.remove(vars_path)
-                except OSError: pass
-            if not os.path.exists(vars_path):
-                create_sized_file(vars_path, 32)
-                vars_src = config['firmware_vars']
-                if not vars_src:
-                    cand = os.path.join(os.path.dirname(code_src), "RISCV_VIRT_VARS.fd")
-                    if os.path.exists(cand):
-                        vars_src = cand
-                if vars_src and os.path.exists(vars_src):
-                    copy_content_to_file(vars_src, vars_path)
+            if not config['dry_run']:
+                if config['snapshot'] and os.path.exists(vars_path):
+                    try: os.remove(vars_path)
+                    except OSError: pass
+                if not os.path.exists(vars_path):
+                    create_sized_file(vars_path, 32)
+                    vars_src = config['firmware_vars']
+                    if not vars_src:
+                        cand = os.path.join(os.path.dirname(code_src), "RISCV_VIRT_VARS.fd")
+                        if os.path.exists(cand):
+                            vars_src = cand
+                    if vars_src and os.path.exists(vars_src):
+                        copy_content_to_file(vars_src, vars_path)
             debuglog(config['debug'], "RISC-V UEFI firmware: {}".format(code_src))
             args_qemu.extend([
                 "-drive", "if=pflash,format=raw,readonly=on,file={}".format(efi_path),
@@ -11299,6 +12298,7 @@ def main():
                 fatal("No RISC-V firmware found. Install edk2-riscv64 "
                       "(RISCV_VIRT_CODE.fd), pass --firmware <path>, or provide "
                       "U-Boot at {}.".format(uboot_bin))
+            firmware_paths.append(uboot_bin)
             args_qemu.extend(["-kernel", uboot_bin])
     elif config['arch'] == "loongarch64":
         # QEMU loongarch virt machine (docs/system/loongarch/virt.rst):
@@ -11325,6 +12325,7 @@ def main():
                   "found. Use a QEMU >= 9.2 that bundles it, or pass "
                   "--firmware <path>.")
         debuglog(config['debug'], "LoongArch UEFI firmware: {}".format(code_src))
+        firmware_paths.append(code_src)
         args_qemu.extend(["-bios", code_src])
     elif config['arch'] == "s390x":
         # QEMU s390-ccw-virtio (IBM Z). The bundled s390-ccw.img firmware
@@ -11861,14 +12862,18 @@ def main():
                         break
                 if not efi_src:
                     efi_src = "/usr/share/qemu/OVMF.fd"  # Default fallback
+            if config['dry_run'] and not os.path.isfile(efi_src):
+                fatal("--dry-run needs local UEFI CODE firmware; install OVMF "
+                      "or use --firmware <path>.")
             debuglog(config['debug'], "UEFI firmware CODE: {}".format(efi_src))
 
             vars_path = os.path.join(output_dir, vm_name + "-OVMF_VARS.fd")
-            if config['snapshot'] and os.path.exists(vars_path):
+            firmware_paths.extend((efi_src, vars_path))
+            if not config['dry_run'] and config['snapshot'] and os.path.exists(vars_path):
                 try: os.remove(vars_path)
                 except OSError: pass
 
-            if not os.path.exists(vars_path):
+            if not os.path.exists(vars_path) or (config['dry_run'] and config['snapshot']):
                 # Prefer copying the matching VARS template so its size/layout
                 # pairs with the CODE firmware; only fall back to a blank store
                 # when no template can be located.
@@ -11891,8 +12896,9 @@ def main():
                             break
                 if vars_template:
                     debuglog(config['debug'], "UEFI firmware VARS template: {}".format(vars_template))
-                    shutil.copy2(vars_template, vars_path)
-                else:
+                    if not config['dry_run']:
+                        shutil.copy2(vars_template, vars_path)
+                elif not config['dry_run']:
                     create_sized_file(vars_path, 4)
 
             args_qemu.extend([
@@ -11981,16 +12987,26 @@ def main():
         args_qemu.extend(["-display", "none"])
 
     # The QEMU monitor powers the stale-DHCP-lease hostfwd rewrite guard and the
-    # boot-debug snapshot. Allocate it for ALL configs, not only when a VNC web
-    # proxy is set up: headless arches (riscv64) and console-off runs use
+    # boot-debug snapshot. Allocate it by default even without a VNC web
+    # proxy: headless arches (riscv64) and console-off runs use
     # -display none and previously had no monitor, so the guard could never
     # detect a mismatched guest IP or rebind hostfwd.
-    if not config['qmon']:
+    unix_sockets = []
+    if config['qmon_disabled']:
+        args_qemu.extend(["-monitor", "none"])
+    elif not config['qmon']:
         config['qmon'] = str(get_free_port(start=4444, end=4544))
         debuglog(config['debug'], "Auto-selected QEMU monitor port: {}".format(config['qmon']))
 
-    if config['qmon']:
+    if config['qmon'].startswith("unix:"):
+        monitor_path = config['qmon'][5:]
+        unix_sockets.append(("--mon", monitor_path))
+        args_qemu.extend(["-monitor", "unix:{},server=on,wait=off".format(monitor_path.replace(",", ",,"))])
+    elif config['qmon']:
         args_qemu.extend(["-monitor", "tcp:127.0.0.1:{},server,nowait,nodelay".format(config['qmon'])])
+    if config['qmp']:
+        unix_sockets.append(("--qmp", config['qmp']))
+        args_qemu.extend(["-qmp", "unix:{},server=on,wait=off".format(config['qmp'].replace(",", ",,"))])
 
     # Always provide RNG to guest. Use rng-builtin as a cross-platform source of entropy.
     # Skipped on sparc64: the sun4u machine has no free PCI slot for virtio-rng
@@ -12016,6 +13032,9 @@ def main():
 
     # Execution
     cmd_list = [qemu_bin] + args_qemu
+    if config['dry_run']:
+        print(json.dumps({"qemu": [str(arg) for arg in cmd_list]}), flush=True)
+        return 0
     cmd_text = format_command_for_display(cmd_list)
     debuglog(config['debug'], "CMD:\n  " + cmd_text)
 
@@ -12025,11 +13044,45 @@ def main():
         config['vnc_password'] = ''.join(random.choices(string.ascii_letters, k=6))
 
     vnc_log_path = os.path.join(output_dir, "{}.vncproxy.log".format(vm_name))
+    if status:
+        for launch_path in firmware_paths + [qemu_bin, riscos_rom_file, sparc64_bios_file, microvm_kernel_file]:
+            require_distinct_status_path(config['status_file'], launch_path, "a QEMU launch file")
+        require_distinct_status_path(config['status_file'], vnc_log_path, "the VNC proxy log")
+        require_distinct_status_path(config['status_file'], vnc_log_path.replace(".vncproxy.log", ".remote"),
+                                     "the VNC tunnel URL")
+        status.describe_vm(config, serial_log_file, hostfwd_specs)
+        status.data["accel"] = status._accel(cmd_list)
+    supervisor = None
+    if config['supervise']:
+        qemu_log_path = os.path.join(output_dir, "{}.qemu.log".format(vm_name))
+        require_distinct_status_path(config['status_file'], qemu_log_path, "the QEMU log")
+        supervisor = _QemuSupervisor(config['qmon'], config['shutdown_timeout_sec'], qemu_log_path, status)
+
+    def log_vnc_proxy_url():
+        local_url = "http://localhost:{}".format(web_port)
+        if supports_ansi_color():
+            local_url = "\x1b[32m{}\x1b[0m".format(local_url)
+        log("VNC Web UI available at {}".format(local_url))
+
+    def finish_without_control_channel(proxy_proc):
+        log("QEMU started without a control channel (--ssh-port off); "
+            "anyvm does not check guest readiness.")
+        if proxy_proc and proxy_proc.poll() is None:
+            log_vnc_proxy_url()
+        if supervisor:
+            return supervisor.wait()
+        return 0
 
     # Function to start (or restart) the VNC Web Proxy monitoring the given QEMU PID
     def start_vnc_proxy_for_pid(qemu_pid):
         if config['vnc'] != "off" and web_port:
             is_audio_enabled = check_qemu_audio_backend(qemu_bin, "vnc")
+            if config['public'] or config['public_vnc']:
+                proxy_listen_addr = '0.0.0.0'
+            elif config['loopback_only']:
+                proxy_listen_addr = '127.0.0.1'
+            else:
+                proxy_listen_addr = ','.join(['127.0.0.1'] + get_private_ips())
             proxy_args = self_argv() + [
                 '--internal-vnc-proxy',
                 str(config['serialport'] if is_vnc_console else port), 
@@ -12040,7 +13093,7 @@ def main():
                 config['qmon'] if config['qmon'] else "",
                 vnc_log_path,
                 '1' if is_vnc_console else '0',
-                '0.0.0.0' if (config['public'] or config['public_vnc']) else ','.join(['127.0.0.1'] + get_private_ips()),
+                proxy_listen_addr,
                 str(config['remote_vnc']) if config['remote_vnc'] else '0',
                 '1' if config['debug'] else '0',
                 str(config['remote_vnc_link_file']) if config['remote_vnc_link_file'] else '0',
@@ -12066,19 +13119,17 @@ def main():
                 popen_kwargs['start_new_session'] = True
             
             try:
-                p = subprocess.Popen(proxy_args, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, **popen_kwargs)
+                start_proxy = supervisor.launch_proxy if supervisor else subprocess.Popen
+                p = start_proxy(proxy_args, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, **popen_kwargs)
                 open_vnc_page(web_port, config['debug'])
-                local_url = "http://localhost:{}".format(web_port)
-                display_local_url = local_url
-                if supports_ansi_color():
-                    display_local_url = "\x1b[32m{}\x1b[0m".format(local_url)
-                log("VNC Web UI available at {}".format(display_local_url))
+                if not config['ssh_disabled'] or config['console']:
+                    log_vnc_proxy_url()
                 if config['vnc_password']:
                     pwd_display = config['vnc_password']
                     if supports_ansi_color():
                         pwd_display = "\x1b[33m{}\x1b[0m".format(pwd_display)
                     log("VNC password: {}".format(pwd_display))
-                if not (config['public'] or config['public_vnc']):
+                if not (config['public'] or config['public_vnc'] or config['loopback_only']):
                     lan_ips = get_private_ips()
                     for ip in lan_ips:
                         lan_url = "http://{}:{}".format(ip, web_port)
@@ -12109,17 +13160,31 @@ def main():
     except:
         pass
 
+    if status:
+        status.write("starting")
     if config['console']:
-        proc = subprocess.Popen(cmd_list)
+        try:
+            proc = launch_qemu(cmd_list, unix_sockets)
+        except OSError as e:
+            if status:
+                fatal("Failed to start QEMU: {}".format(e))
+            raise
+        if status:
+            status.booted(proc, cmd_list)
+            status.write("running")
         proxy_proc = start_vnc_proxy_for_pid(proc.pid)
         proc.wait()
+        if status:
+            status.write("stopped", exit_code=proc.returncode, stop_reason="qemu-exit")
     else:
-        # Background run
-        try:
-            proc = subprocess.Popen(cmd_list, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            proxy_proc = start_vnc_proxy_for_pid(proc.pid)
-        except OSError as e:
-            fatal("Failed to start QEMU: {}".format(e))
+        def launch_background(command):
+            if supervisor:
+                return supervisor.launch(command, unix_sockets)
+            child = launch_qemu(command, unix_sockets, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if status:
+                status.booted(child, command)
+            return child
 
         def fail_with_output(reason):
             stdout_data = proc.stdout.read() or b""
@@ -12129,13 +13194,28 @@ def main():
             combined = err_msg or out_msg or "(no output)"
             fatal("{} (code {}). Output:\n{}".format(reason, proc.returncode, combined))
 
+        launch_complete = False
+        tail_stop_event = wait_timer_stop = None
         try:
+            try:
+                proc = launch_background(cmd_list)
+                proxy_proc = start_vnc_proxy_for_pid(proc.pid)
+            except OSError as e:
+                fatal("Failed to start QEMU: {}".format(e))
+            launch_complete = True
+
             time.sleep(1)
             if proc.poll() is not None:
                 fail_with_output("QEMU exited immediately")
 
             qemu_start_time = time.time()
             log("Started QEMU (PID: {})".format(proc.pid))
+            if config['ssh_disabled']:
+                if supervisor:
+                    supervisor.guest_ready()
+                elif status:
+                    status.write("running")
+                return finish_without_control_channel(proxy_proc)
             
             tail_stop_event = threading.Event()
             should_tail = config['debug'] and serial_log_file
@@ -12322,19 +13402,19 @@ def main():
 
                     speed_cells_per_sec = 18.0
 
-                    bg_char = "░"
+                    bg_char = "\u2591"
 
                     def shade_for_fraction(filled_fraction):
                         # filled_fraction: 0.0 (empty) .. 1.0 (full)
                         # Only render a fully solid block when truly full.
                         if filled_fraction >= 1.0:
-                            return "█"
+                            return "\u2588"
                         if filled_fraction >= 0.75:
-                            return "▓"
+                            return "\u2593"
                         if filled_fraction >= 0.50:
-                            return "▒"
+                            return "\u2592"
                         if filled_fraction >= 0.25:
-                            return "░"
+                            return "\u2591"
                         return bg_char
 
                     cells = [bg_char] * inner
@@ -12359,7 +13439,7 @@ def main():
                             full = int(boundary)
                             frac = boundary - full
                             for idx in range(min(full, inner)):
-                                cells[idx] = "█"
+                                cells[idx] = "\u2588"
                                 bright[idx] = True
                             if 0 <= full < inner:
                                 cells[full] = shade_for_fraction(frac)
@@ -12381,7 +13461,7 @@ def main():
                                 bright[full_empty] = (frac < 1.0)
                             # remaining cells stay filled
                             for idx in range(full_empty + 1, inner):
-                                cells[idx] = "█"
+                                cells[idx] = "\u2588"
                                 bright[idx] = True
 
                     bar_text = "[{}]".format("".join(cells))
@@ -12443,9 +13523,9 @@ def main():
                     visible_len = len(prefix)
                 else:
                     inner = max(1, bar_total - 2)
-                    bar_text = "[{}]".format("█" * inner)
+                    bar_text = "[{}]".format("\u2588" * inner)
                     if use_color:
-                        bar_render = "[" + green + ("█" * inner) + reset + "]"
+                        bar_render = "[" + green + ("\u2588" * inner) + reset + "]"
                     else:
                         bar_render = bar_text
                     line = "{} {}".format(prefix, bar_render)
@@ -12531,8 +13611,11 @@ def main():
             vm_never_started = False
             dead_vm_checked = False
             while True:
+                if supervisor:
+                    supervisor._check_stop()
                 if proc.poll() is not None:
-                    if accel == "whpx" and not config['whpx']:
+                    if (accel == "whpx" and not config['whpx']
+                            and not config['require_accel']):
                         # Auto-enabled WHPX can abort mid-boot when the guest
                         # executes something QEMU's WHPX instruction emulator
                         # cannot handle (GhostBSD's SSE store to an MMIO
@@ -12540,7 +13623,7 @@ def main():
                         # such guest worked under TCG -- that was the default
                         # before WHPX auto-enable -- so fall back to TCG via
                         # the retry path instead of failing. An explicit
-                        # --whpx skips this and fails hard as before.
+                        # --whpx or --require-accel skips the fallback.
                         log("QEMU exited during boot (code {}) under auto-enabled WHPX; falling back to TCG...".format(proc.poll()))
                         whpx_died_early = True
                         break
@@ -12686,6 +13769,8 @@ def main():
                                     log("Tunnel Error: {}".format(err_match.group(1)))
                                 else:
                                     log("Remote Tunnel failed to provide a URL. Check {} for details.".format(vnc_log))
+                    except _AnyvmStopRequest:
+                        raise
                     except:
                         pass
             
@@ -12721,7 +13806,8 @@ def main():
                     log("Boot probe timed out; sweeping guest IPs {0}{1}-{0}254 before restart...".format(SLIRP_NETWORK_PREFIX, 10))
                     swept_ip = probe_guest_by_ip_sweep(
                         config['qmon'], hostfwd_specs, ssh_base_cmd,
-                        probe_timeout=max(2, probe_timeout_sec), debug=config['debug'])
+                        probe_timeout=max(2, probe_timeout_sec), debug=config['debug'],
+                        check_stop=supervisor._check_stop if supervisor else None)
                 if swept_ip:
                     success = True
                     log("VM reachable at {} after hostfwd rewrite; skipping QEMU restart.".format(swept_ip))
@@ -12744,7 +13830,11 @@ def main():
                     log("Killing the dead QEMU and retrying with a different CPU model...")
                 elif not whpx_died_early:
                     log("Boot timed out after {} seconds. Killing QEMU and retrying...".format(boot_timeout_seconds))
-                    _dump_boot_debug_snapshot(config, "first-timeout", serial_log_file, config.get('qmon'), output_dir, vm_name, proc, cmd_list=cmd_list)
+                    _dump_boot_debug_snapshot(
+                        config, "first-timeout", serial_log_file, config.get('qmon'), output_dir, vm_name,
+                        proc, cmd_list=cmd_list, check_stop=supervisor._check_stop if supervisor else None)
+                if supervisor:
+                    supervisor._check_stop()
                 terminate_process(proc, "QEMU")
                 if proxy_proc:
                     terminate_process(proxy_proc, "VNC Proxy")
@@ -12845,7 +13935,7 @@ def main():
                 except Exception:
                     pass
                 try:
-                    proc = subprocess.Popen(cmd_list_retry, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    proc = launch_background(cmd_list_retry)
                     proxy_proc = start_vnc_proxy_for_pid(proc.pid)
                 except OSError as e:
                     fatal("Failed to restart QEMU: {}".format(e))
@@ -12878,6 +13968,8 @@ def main():
                     proc.pid, retry_boot_timeout_seconds, probe_timeout_sec, config.get('qmon') or '<unset>', config['sshport']))
 
                 while True:
+                    if supervisor:
+                        supervisor._check_stop()
                     if proc.poll() is not None:
                         fail_with_output("QEMU terminated during boot (retry)")
 
@@ -12971,6 +14063,10 @@ def main():
                     except Exception:
                         pass
             
+            if supervisor:
+                supervisor.guest_ready()
+            elif status:
+                status.write("running")
             qemu_elapsed = time.time() - qemu_start_time
             debuglog(config['debug'], "VM Ready! Boot took {:.2f} seconds. Connect with: ssh {}".format(qemu_elapsed, vm_name))
             
@@ -13028,6 +14124,8 @@ def main():
                 if is_apple_silicon and config['os'] == 'openindiana':
                     log("Apple Silicon detected: waiting 5s for OpenIndiana services to settle...")
                     time.sleep(5)
+                if supervisor:
+                    supervisor._check_stop()
                 sync_vm_time(config, ssh_base_cmd)
                 debuglog(config['debug'], "[trace] sync_vm_time returned")
 
@@ -13069,6 +14167,8 @@ Host host
                 p.wait()
                 debuglog(config['debug'], "[trace] VM .ssh/config injection rc={}".format(p.returncode))
             # Mount Shared Folders
+            if supervisor:
+                supervisor._check_stop()
             debuglog(config['debug'], "[trace] vpaths={!r} sync={!r} -> will mount: {}".format(
                 config['vpaths'], config.get('sync'),
                 bool(config['vpaths']) and config['sync'] != 'no'))
@@ -13093,10 +14193,14 @@ Host host
                             with open(os.devnull, 'w') as devnull:
                                 if subprocess.call("command -v sudo", shell=True, stdout=devnull, stderr=devnull) == 0:
                                      sudo_cmd = ["sudo"]
+                        except _AnyvmStopRequest:
+                            raise
                         except:
                             pass
 
                 for vpath_str in config['vpaths']:
+                    if supervisor:
+                        supervisor._check_stop()
                     try:
                         debuglog(config['debug'], "Processing -v argument: {}".format(vpath_str))
                         vhost, vguest = split_vpath(vpath_str)
@@ -13154,6 +14258,9 @@ Host host
 
                     except ValueError:
                         log("Invalid format for -v. Use host_path:guest_path")
+
+            if supervisor:
+                return supervisor.wait()
 
             if config['console']:
                  log("======================================")
@@ -13318,7 +14425,7 @@ Host host
                             if supports_ansi_color():
                                 pwd_display = "\x1b[33m{}\x1b[0m".format(pwd_display)
                             log("VNC password: {}".format(pwd_display))
-                        if not (config['public'] or config['public_vnc']):
+                        if not (config['public'] or config['public_vnc'] or config['loopback_only']):
                             for ip in get_private_ips():
                                 lan_url = "http://{}:{}".format(ip, web_port)
                                 if supports_ansi_color():
@@ -13335,9 +14442,13 @@ Host host
                     log("======================================")
                 else:
                     log("VM has exited")
+                    if status:
+                        status.write("stopped", exit_code=proc.poll(), stop_reason="qemu-exit")
             return guest_rc
+        except _AnyvmStopRequest:
+            return supervisor.stop(wait_timer_stop)
         except KeyboardInterrupt:
-            if not config['detach']:
+            if launch_complete and not config['detach']:
                 terminate_process(proc, "QEMU")
                 if 'proxy_proc' in locals() and proxy_proc:
                     # On Windows, wait a bit for proxy to exit gracefully via its own monitor
@@ -13348,6 +14459,14 @@ Host host
                             time.sleep(0.5)
                     terminate_process(proxy_proc, "VNC Proxy")
             raise
+        finally:
+            if supervisor:
+                supervisor.closing = True
+                tunnel_wait_stop.set()
+                for stop_event in (tail_stop_event, wait_timer_stop):
+                    if stop_event is not None:
+                        stop_event.set()
+                supervisor.close()
 
 def is_pid_alive_main(pid):
     """Helper for the main process to check PID status (duplicated to avoid circular/proxy dependency issues)"""

@@ -606,6 +606,54 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
     `124` means the command did not finish within `--exec-timeout-sec` and
     `255` means the telnet session itself failed.
 
+### Headless / service use
+
+These options let a service manager (systemd, balena, a container supervisor)
+run anyvm with no listener it did not ask for, no download, and a predictable
+shutdown. Each one is independent, and none changes anything unless you pass
+it. Add `--vnc off` to drop the VNC server and its web console as well.
+
+```
+python3 anyvm.py --os alpine --qcow2 /data/alpine.qcow2 --qcow2-sha256 <hex> \
+  --require-accel --loopback-only --ssh-port off --serial off --vnc off \
+  --mon unix:/run/vm/hmp.sock --qmp /run/vm/qmp.sock --seed /data/seed.iso \
+  -p 8080:80 --supervise --shutdown-timeout-sec 60 --status-file /run/vm/status.json
+```
+
+- `--qcow2-sha256 <hex>` / `--qcow2-sha512 <hex>` / `--qcow2-size <bytes>`: Verify the `--qcow2` image before anything else runs; a mismatch stops anyvm with an error. They require `--qcow2`.
+  - The check reads the file by its path and QEMU opens that path again later, so keep the image where nothing can replace it in between.
+
+- `--ssh-port off`: No control channel. anyvm adds no SSH forward, downloads no host or private key, writes nothing under `~/.ssh`, does not wait for the guest to boot, and syncs no folders. It returns once QEMU has started, or stays to supervise it with `--supervise`.
+  - Conflicts with `-v`, `-- <cmd>`, `--sync` (other than `no`), `--sync-time` (other than `off`), `--accept-vm-ssh`, `--ssh-name`, `--host-ssh-port` and `--attach`.
+
+- `--serial off`: No TCP serial listener. The serial console is written to `<vm>.serial.log` in the VM's data directory instead. Conflicts with `--vnc console` and `--console`.
+
+- `--mon off`: No HMP monitor (`-monitor none`). `--mon unix:<path>`: the HMP monitor on a Unix socket instead of a TCP port.
+
+- `--qmp <path>`: QMP on a Unix socket, for the caller: anyvm never connects to it.
+  - This socket and a `--mon unix:` socket are both created under umask `077`, so only the owner can connect. The parent directory must exist. A stale socket left at the path is replaced; one that a running process still answers on is an error. Unix sockets are not available on Windows.
+
+- `--loopback-only`: Bind every host listener (port forwards, SSH, the VNC web console) to `127.0.0.1` only. By default anyvm also listens on the host's private LAN addresses. It also keeps the automatic remote VNC tunnel (the default on a host without a browser) off. Conflicts with `--public`, `--public-vnc`, `--public-ssh` and `--remote-vnc`.
+
+- `--require-accel`: Refuse to run under TCG. anyvm exits with an error when no hardware accelerator (KVM, HVF, WHPX) is usable or when the guest always runs under TCG (riscv64, sparc64, armv7, loongarch64, or a guest this host can only emulate, such as aarch64 on x86_64), and it does not retry under TCG when WHPX fails. Conflicts with `--tcg`.
+
+- `--seed <file>`: Attach a file as a read-only raw disk on the same bus as the root disk, typically a cloud-init NoCloud seed ISO labelled `cidata` that holds `user-data` and `meta-data`. The guest has to look for it itself; images that run cloud-init do. Nothing from the host environment is passed in. Not supported for RISC OS (armv7).
+  - Example: `xorriso -as mkisofs -o seed.iso -V cidata -J -r seed/`, then `python3 anyvm.py --os alpine --seed seed.iso`
+
+- `--supervise`: Stay in the foreground for the VM's whole life. On SIGTERM, SIGINT or SIGHUP anyvm sends an ACPI power-off through the QEMU monitor, waits up to `--shutdown-timeout-sec <n>` seconds (default `90`), then kills QEMU. A second signal kills it at once, and so does a guest that boots with ACPI off.
+  - QEMU runs in its own process group, so a terminal's Ctrl-C reaches anyvm first. QEMU's output goes to `<vm>.qemu.log`.
+  - Exit status: `0` when the guest powered off cleanly, `124` when QEMU had to be killed, and QEMU's own exit code when it stopped by itself once the guest was up. A failure before that, QEMU exiting during boot included, exits `1`.
+  - Conflicts with `--detach`, `--console`, `-- <cmd>`, `--attach` and `--mon off`.
+
+- `--status-file <path>`: Write the VM's lifecycle to this file as JSON, replaced atomically on every change.
+  - `state`: `starting`, `booting`, `running`, `stopping`, `stopped` (or `failed`). `stop_reason`: `clean`, `forced`, `qemu-exit` or `error`. `accel`: the accelerator actually in use, `tcg` included.
+  - Other fields: `schema` (`1`), `anyvm_pid`, `qemu_pid`, `os`, `release`, `arch`, `ssh_port`, `serial_tcp`, `serial_log`, `monitor`, `qmp`, `forwards`, `supervised`, `exit_code`, `updated` (UTC).
+  - The first record is written as soon as the arguments are checked, so a stale record from an earlier run never survives a failed start; a failed run ends with `failed`. Only `--supervise` keeps the file current until the VM stops; without it the last write is the one made before anyvm exits.
+  - Conflicts with `--attach`, which starts no VM of its own.
+
+- `--dry-run`: Print the QEMU command line as JSON (`{"qemu": [...]}`) on the last line of standard output and exit without starting the VM (it may still run `qemu-system-* --version` probes). It uses only local files (the `--qcow2` image, or one already extracted under `--data-dir` or `--cache-dir`), creates no files and downloads nothing.
+  - Example: `python3 anyvm.py --os alpine --qcow2 /data/alpine.qcow2 --dry-run`
+
 
 
 
