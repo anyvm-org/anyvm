@@ -303,10 +303,11 @@ winget install SoftwareFreedomConservancy.QEMU
 pacman.exe -S --noconfirm mingw-w64-ucrt-x86_64-qemu
 ```
 
-- Or install with Chocolatey:
+- Or install with Chocolatey. Pin the version: the qemu 2026.12.5 package
+  stops on a "Failed loading SDL3 library" error dialog at every start.
 
 ```bash
-choco install qemu
+choco install qemu --version=2026.8.11
 ```
 
 ## 7. Notes

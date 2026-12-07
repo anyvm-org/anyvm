@@ -5200,8 +5200,9 @@ def deps_install_hint():
         return ("Install the dependencies with:\n"
                 "  winget install --id SoftwareFreedomConservancy.QEMU\n"
                 "  winget install facebook.zstd\n"
-                "(or: choco install qemu), then open a new terminal so PATH"
-                " is refreshed.\n"
+                "(or: choco install qemu --version=2026.8.11; Chocolatey's"
+                " qemu 2026.12.5 stops on a missing-SDL3 error dialog),"
+                " then open a new terminal so PATH is refreshed.\n"
                 "ssh ships with Windows: Settings > System > Optional"
                 " features > OpenSSH Client.")
     if platform.system() == "Darwin":
@@ -5234,16 +5235,79 @@ def qemu_has_accel(qemu_bin, accel_name):
     if not qemu_bin:
         return False
     if qemu_bin not in _accel_help_cache:
-        try:
-            proc = subprocess.Popen([qemu_bin, "-accel", "help"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            stdout, stderr = proc.communicate()
-            output = (stdout.decode('utf-8', errors='ignore') +
-                      stderr.decode('utf-8', errors='ignore'))
-        except Exception:
-            output = ""
-        _accel_help_cache[qemu_bin] = output.split()
+        output = run_qemu_probe(qemu_bin, ["-accel", "help"])
+        if output is None:
+            # Not cached: a probe that failed or timed out says nothing
+            # about the next launch (a hung binary is skipped within this
+            # one anyway).
+            return False
+        _accel_help_cache[qemu_bin] = output.decode('utf-8', errors='ignore').split()
     return accel_name in _accel_help_cache[qemu_bin]
+
+
+# Seconds a QEMU capability probe (--version, -accel help, ...) may take.
+# Unbounded, one broken binary hung anyvm for good: Chocolatey's qemu
+# 2026.12.5 for Windows ships sdl2-compat as SDL2.dll without SDL3.dll and
+# stops on a modal "Failed loading SDL3 library" dialog before it prints
+# anything, which on a headless CI runner nobody ever dismisses. 30 s leaves
+# room for a cold start on a loaded Windows runner whose virus scanner reads
+# a freshly installed QEMU and its DLLs first.
+QEMU_PROBE_TIMEOUT_SEC = 30
+# Binaries that timed out once in this launch are not probed again (_main
+# empties the set at the start of every launch).
+_qemu_probe_hung = set()
+
+
+def _stop_qemu_probe(proc):
+    """Kill a probe child and wait at most 5 s for it."""
+    try:
+        proc.kill()
+    except OSError:
+        # Windows refuses TerminateProcess with access denied; the bounded
+        # wait below still applies.
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except (subprocess.TimeoutExpired, OSError):
+        # A grandchild that inherited the pipe can keep it open.
+        pass
+
+
+def run_qemu_probe(qemu_bin, args, stderr=subprocess.STDOUT, check=False):
+    """Run `qemu_bin args` and return its output bytes, or None.
+
+    None when the binary is missing, cannot start, exits non-zero with
+    check, fails to deliver its output, or does not exit within
+    QEMU_PROBE_TIMEOUT_SEC (it is killed, a warning is logged and the binary
+    is recorded in _qemu_probe_hung).
+    """
+    if not qemu_bin or qemu_bin in _qemu_probe_hung:
+        return None
+    try:
+        proc = subprocess.Popen([qemu_bin] + list(args),
+                                stdout=subprocess.PIPE, stderr=stderr)
+    except (OSError, ValueError):
+        return None
+    try:
+        output, _ = proc.communicate(timeout=QEMU_PROBE_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        _qemu_probe_hung.add(qemu_bin)
+        _stop_qemu_probe(proc)
+        log("Warning: QEMU {} did not exit within {} s when asked for `{}`; it was "
+            "stopped and is not asked anything else in this launch.".format(
+                qemu_bin, QEMU_PROBE_TIMEOUT_SEC, " ".join(args)))
+        return None
+    except OSError:
+        _stop_qemu_probe(proc)
+        return None
+    except BaseException:
+        # Ctrl-C or a stop request: do not leave the child behind
+        # (subprocess.check_output, used here before, killed it too).
+        _stop_qemu_probe(proc)
+        raise
+    if check and proc.returncode != 0:
+        return None
+    return output
 
 
 def fail_required_accel(host_arch, guest_arch, tcg_reason=None):
@@ -5257,44 +5321,28 @@ def fail_required_accel(host_arch, guest_arch, tcg_reason=None):
 
 def check_qemu_audio_backend(qemu_bin, backend_name):
     """Checks if the QEMU binary supports the specified audio backend."""
-    try:
-        proc = subprocess.Popen([qemu_bin, "-audiodev", "help"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stdout, stderr = proc.communicate()
-        output = (stdout.decode('utf-8', errors='ignore') +
-                  stderr.decode('utf-8', errors='ignore'))
-        return backend_name in output
-    except Exception:
-        return False
+    output = run_qemu_probe(qemu_bin, ["-audiodev", "help"])
+    return output is not None and backend_name in output.decode('utf-8', errors='ignore')
 
 def qemu_version(qemu_bin):
     """Returns the QEMU version as a (major, minor) int tuple, or None."""
-    if not qemu_bin:
+    out = run_qemu_probe(qemu_bin, ["--version"], stderr=DEVNULL, check=True)
+    if out is None:
         return None
-    try:
-        out = subprocess.check_output([qemu_bin, "--version"], stderr=DEVNULL)
-        m = re.search(r"version\s+(\d+)\.(\d+)", out.decode('utf-8', errors='ignore'))
-        if m:
+    m = re.search(r"version\s+(\d+)\.(\d+)", out.decode('utf-8', errors='ignore'))
+    if m:
+        try:
             return (int(m.group(1)), int(m.group(2)))
-    except Exception:
-        pass
+        except ValueError:
+            # More digits than int() accepts (Python 3.11+ caps the length).
+            return None
     return None
 
 def qemu_help_lists(qemu_bin, option, needle):
-    """True when `qemu_bin <option> help` mentions needle (bounded: a QEMU
-    that never exits must not hang the launch)."""
-    try:
-        proc = subprocess.Popen([qemu_bin, option, "help"],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            stdout, stderr = proc.communicate(timeout=15)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            return False
-        return needle in (stdout.decode('utf-8', errors='ignore') +
-                          stderr.decode('utf-8', errors='ignore'))
-    except Exception:
-        return False
+    """True when `qemu_bin <option> help` mentions needle (stdout or stderr,
+    any exit code; bounded like every other QEMU probe)."""
+    output = run_qemu_probe(qemu_bin, [option, "help"])
+    return output is not None and needle in output.decode('utf-8', errors='ignore')
 
 def find_gl_render_node(qemu_bin, debug=False):
     """Returns the DRM render node for a virtio-vga-gl + egl-headless display,
@@ -6011,11 +6059,8 @@ def freebsd_release_major(release):
 def qemu_cpu_models(qemu_bin):
     """Returns the set of CPU model names listed by 'qemu -cpu help',
     or an empty set on any failure."""
-    if not qemu_bin:
-        return set()
-    try:
-        out = subprocess.check_output([qemu_bin, "-cpu", "help"], stderr=DEVNULL)
-    except Exception:
+    out = run_qemu_probe(qemu_bin, ["-cpu", "help"], stderr=DEVNULL, check=True)
+    if out is None:
         return set()
     models = set()
     for line in out.decode('utf-8', errors='ignore').splitlines():
@@ -9036,6 +9081,10 @@ def main():
 
 
 def _main(status_holder):
+    # A QEMU probe that timed out in an earlier launch of this process says
+    # nothing about this one.
+    _qemu_probe_hung.clear()
+
     # Route downloads through any proxy configured in the environment.
     # Done before the internal-mode dispatch because the VNC proxy child
     # process downloads cloudflared through the same helpers.
@@ -10959,12 +11008,18 @@ def _main(status_holder):
     # neither the install output nor the package metadata names the QEMU
     # release -- so without this a Windows CI log cannot answer "which QEMU
     # was that?" at all. One cheap subprocess, once per launch.
-    try:
-        _qv = subprocess.check_output([qemu_bin, "--version"], stderr=DEVNULL)
+    _qv = run_qemu_probe(qemu_bin, ["--version"], stderr=DEVNULL, check=True)
+    if qemu_bin in _qemu_probe_hung:
+        # It would hang the same way at launch; stop with a reason instead.
+        fatal("QEMU {} did not exit within {} s when asked for --version. This "
+              "QEMU build looks broken (a Windows build can stop on an error "
+              "dialog, such as a missing DLL); install a different QEMU build."
+              .format(qemu_bin, QEMU_PROBE_TIMEOUT_SEC))
+    if _qv is not None:
         _qv = _qv.decode("utf-8", "replace").strip().splitlines()
         debuglog(config['debug'], "QEMU: {} ({})".format(
             _qv[0] if _qv else "?", qemu_bin))
-    except Exception:
+    else:
         debuglog(config['debug'], "QEMU: version query failed ({})".format(qemu_bin))
 
     # VNC Console Auto-detection logic:
@@ -11251,8 +11306,14 @@ def _main(status_holder):
                 os.path.basename(qemu_bin), accel, os.path.basename(alt_bin)))
             qemu_bin = alt_bin
         else:
-            tcg_reason = "QEMU {} was built without the {} accelerator".format(
-                os.path.basename(qemu_bin), accel)
+            if qemu_bin in _qemu_probe_hung:
+                # --version answered (the check above), `-accel help` did not.
+                tcg_reason = ("QEMU {} did not answer within {} s when asked which "
+                              "accelerators it has".format(
+                                  os.path.basename(qemu_bin), QEMU_PROBE_TIMEOUT_SEC))
+            else:
+                tcg_reason = "QEMU {} was built without the {} accelerator".format(
+                    os.path.basename(qemu_bin), accel)
             log("Warning: {}; falling back to TCG.".format(tcg_reason))
             accel = "tcg"
 

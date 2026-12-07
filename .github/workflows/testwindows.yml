@@ -94,8 +94,13 @@ jobs:
     - name: Install dependencies
       shell: bash
       run: |
+        # QEMU is pinned: Chocolatey's qemu 2026.12.5 (qemu-w64-setup-20261205)
+        # ships sdl2-compat as SDL2.dll but no SDL3.dll, so every QEMU start
+        # blocks on a "Failed loading SDL3 library" dialog. Unpin once a
+        # fixed build is out.
         for i in 1 2 3; do
-          choco install -y --no-progress qemu zstandard && exit 0
+          choco install -y --no-progress qemu --version=2026.8.11 &&
+            choco install -y --no-progress zstandard && exit 0
           echo "Attempt $i failed, sleeping 15s..."
           sleep 15
         done
@@ -182,8 +187,13 @@ jobs:
     - name: Install dependencies
       shell: bash
       run: |
+        # QEMU is pinned: Chocolatey's qemu 2026.12.5 (qemu-w64-setup-20261205)
+        # ships sdl2-compat as SDL2.dll but no SDL3.dll, so every QEMU start
+        # blocks on a "Failed loading SDL3 library" dialog. Unpin once a
+        # fixed build is out.
         for i in 1 2 3; do
-          choco install -y --no-progress qemu zstandard && exit 0
+          choco install -y --no-progress qemu --version=2026.8.11 &&
+            choco install -y --no-progress zstandard && exit 0
           echo "Attempt $i failed, sleeping 15s..."
           sleep 15
         done
@@ -281,8 +291,13 @@ jobs:
     - name: Install dependencies
       shell: bash
       run: |
+        # QEMU is pinned: Chocolatey's qemu 2026.12.5 (qemu-w64-setup-20261205)
+        # ships sdl2-compat as SDL2.dll but no SDL3.dll, so every QEMU start
+        # blocks on a "Failed loading SDL3 library" dialog. Unpin once a
+        # fixed build is out.
         for i in 1 2 3; do
-          choco install -y --no-progress qemu zstandard && exit 0
+          choco install -y --no-progress qemu --version=2026.8.11 &&
+            choco install -y --no-progress zstandard && exit 0
           echo "Attempt $i failed, sleeping 15s..."
           sleep 15
         done

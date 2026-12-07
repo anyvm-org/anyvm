@@ -28,6 +28,8 @@ def load_anyvm():
 
 
 AV = load_anyvm()
+# MainHeadlessTests.setUp replaces it; some tests need the real one.
+REAL_QEMU_HAS_ACCEL = AV.qemu_has_accel
 
 
 class QemuSupervisorTests(unittest.TestCase):
@@ -564,6 +566,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.popen = self.patch(AV.subprocess, "Popen", self.forbidden("subprocess"))
         self.patch(AV.subprocess, "call", self.forbidden("subprocess.call"))
         self.patch(AV.subprocess, "check_output", mock.Mock(return_value=b"QEMU emulator version 11.0.0\n"))
+        self.patch(AV, "run_qemu_probe", mock.Mock(return_value=b"QEMU emulator version 11.0.0\n"))
 
     def patch(self, target, name, replacement):
         return self.stack.enter_context(mock.patch.object(target, name, replacement))
@@ -990,6 +993,88 @@ class MainHeadlessTests(unittest.TestCase):
         self.assertNotIn(AV._QemuStatus.failed, [getattr(hook, "__func__", None)
                                                  for hook in AV._fatal_hooks])
         self.launch.assert_not_called()
+
+    def test_qemu_that_hangs_on_version_stops_before_launch(self):
+        def hang(qemu_bin, args, **options):
+            AV._qemu_probe_hung.add(qemu_bin)
+            return None
+
+        AV.run_qemu_probe.side_effect = hang
+        with mock.patch.object(AV, "_qemu_probe_hung", set()):
+            code, _, stderr = self.invoke("--qcow2", str(self.image), "--vnc", "off")
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            stderr,
+            "Error: QEMU {} did not exit within {} s when asked for --version. This "
+            "QEMU build looks broken (a Windows build can stop on an error "
+            "dialog, such as a missing DLL); install a different QEMU build.\n"
+            .format(self.qemu_bin, AV.QEMU_PROBE_TIMEOUT_SEC))
+        self.launch.assert_not_called()
+
+    def test_qemu_that_hangs_on_version_leaves_a_failed_status_record(self):
+        def hang(qemu_bin, args, **options):
+            AV._qemu_probe_hung.add(qemu_bin)
+            return None
+
+        AV.run_qemu_probe.side_effect = hang
+        with mock.patch.object(AV, "_qemu_probe_hung", set()):
+            code, _, stderr = self.invoke("--qcow2", str(self.image), "--vnc", "off",
+                                          "--status-file", str(self.status_path))
+        self.assertEqual(code, 1)
+        self.assertIn("did not exit within", stderr)
+        state = self.read_status()
+        self.assertEqual((state["state"], state["exit_code"], state["stop_reason"]),
+                         ("failed", 1, "error"))
+        self.launch.assert_not_called()
+
+    def test_accel_probe_timeout_is_named_as_the_reason(self):
+        self.kvm_exists = self.kvm_writable = True
+
+        def hang_on_accel(qemu_bin, args, **options):
+            if list(args) == ["--version"]:
+                return b"QEMU emulator version 11.0.0\n"
+            AV._qemu_probe_hung.add(qemu_bin)
+            return None
+
+        AV.run_qemu_probe.side_effect = hang_on_accel
+        reason = ("QEMU qemu did not answer within {} s when asked which accelerators "
+                  "it has".format(AV.QEMU_PROBE_TIMEOUT_SEC))
+        with mock.patch.object(AV, "qemu_has_accel", REAL_QEMU_HAS_ACCEL), \
+                mock.patch.object(AV, "_accel_help_cache", {}), \
+                mock.patch.object(AV, "_qemu_probe_hung", set()):
+            code, _, stderr = self.invoke("--qcow2", str(self.image), "--vnc", "off",
+                                          "--dry-run", "--require-accel")
+            self.assertEqual((code, stderr), (1, (
+                "Error: --require-accel: host arch x86_64, guest arch x86_64: {}. "
+                "QEMU was not started.\n".format(reason))))
+            code, stdout, stderr = self.invoke("--qcow2", str(self.image), "--vnc", "off",
+                                               "--dry-run")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertIn("Warning: {}; falling back to TCG.".format(reason), stdout)
+        argv = json.loads(stdout.splitlines()[-1])["qemu"]
+        self.assertIn("accel=tcg,", argv[argv.index("-machine") + 1])
+
+    def test_a_probe_that_hung_in_an_earlier_launch_is_forgotten(self):
+        with mock.patch.object(AV, "_qemu_probe_hung", {self.qemu_bin}):
+            code, _, stderr = self.invoke("--qcow2", str(self.image), "--vnc", "off",
+                                          "--dry-run")
+        self.assertEqual((code, stderr), (0, ""))
+
+    def test_launch_logs_the_version_query_outcome(self):
+        for reply, logged in ((b"QEMU emulator version 11.0.0\n",
+                               "QEMU: QEMU emulator version 11.0.0 ({})"),
+                              (b"", "QEMU: ? ({})"),
+                              (None, "QEMU: version query failed ({})")):
+            with self.subTest(reply=reply):
+                AV.run_qemu_probe.reset_mock()
+                AV.run_qemu_probe.return_value = reply
+                code, stdout, stderr = self.invoke("--qcow2", str(self.image), "--vnc",
+                                                   "off", "--dry-run", "--debug")
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertIn(logged.format(self.qemu_bin), stdout)
+                self.assertIn(mock.call(self.qemu_bin, ["--version"], stderr=AV.DEVNULL,
+                                        check=True),
+                              AV.run_qemu_probe.call_args_list)
 
     def test_dependency_gate_asks_only_for_the_tools_each_mode_uses(self):
         self.which.side_effect = lambda name: None
