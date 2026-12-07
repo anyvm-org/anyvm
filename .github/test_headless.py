@@ -745,6 +745,29 @@ class MainHeadlessTests(unittest.TestCase):
         argv = self.dry_run("--require-accel")
         self.assertIn("accel=kvm", self.options(argv, "-machine")[0])
 
+    def test_netbsd_amx_mask_reaches_kvm_cpu(self):
+        # Pre-9.5/10.2 NetBSD gets -amx-tile on the KVM -cpu host string
+        # (netbsd_amx_mask(); the helper itself: test_netbsd_amx_mask.py).
+        self.kvm_exists = self.kvm_writable = True
+        self.patch(AV, "host_nested_amd_with_avx512", mock.Mock(return_value=False))
+        host = "host,kvm=on,l3-cache=on,+hypervisor,migratable=no,+invtsc"
+        cases = [
+            (("--release", "10.1"), (11, 0), host + ",-amx-tile,pmu=off"),
+            (("--release", "9.0"), (7, 0), host + ",-amx-tile,pmu=off"),
+            (("--release", "10.2"), (11, 0), host + ",pmu=off"),
+            (("--release", "10.1"), (6, 2), host + ",pmu=off"),
+            (("--release", "10.1"), None, host + ",pmu=off"),
+            (("--release", "10.1", "--cpu-type", "qemu64"), (11, 0), "qemu64,pmu=off"),
+        ]
+        for args, qver, cpu in cases:
+            with self.subTest(args=args, qver=qver):
+                AV.qemu_version.return_value = qver
+                argv = self.dry_run("--require-accel", *args, os_name="netbsd")
+                self.assertEqual(self.options(argv, "-cpu"), [cpu])
+        AV.qemu_version.return_value = (11, 0)
+        argv = self.dry_run("--tcg", "--release", "10.1", os_name="netbsd")
+        self.assertNotIn("amx", self.options(argv, "-cpu")[0])
+
     def test_default_dry_run_keeps_legacy_listeners(self):
         argv = self.dry_run()
         self.assertEqual(argv[0], self.qemu_bin)

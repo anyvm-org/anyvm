@@ -5338,6 +5338,40 @@ def qemu_version(qemu_bin):
             return None
     return None
 
+# NetBSD releases whose kernel overflows its FPU save area when the guest
+# sees Intel AMX state; see netbsd_amx_mask().
+NETBSD_AMX_XSAVE_RELEASES = ("8.0", "8.1", "8.2", "9.0", "9.1", "9.2", "9.3",
+                             "9.4", "10.0", "10.1")
+
+def netbsd_amx_mask(os_name, release, qemu_bin):
+    """Returns ",-amx-tile" to append to a KVM "-cpu host" string, or "".
+
+    NetBSD before 9.5 / 10.2 sizes its FPU save area from CPUID leaf 0xD
+    ECX, i.e. every state component the CPU supports. On a host with Intel
+    AMX that is ~11 KB (TILEDATA alone is 8 KB), the save area overflows
+    the PCB and the kernel panics while forking init (vmactions/netbsd-vm#21,
+    Xeon 8573C / 6975P-C runners). Fixed upstream by "PR 57661: limit
+    extended CPU state save to supported features" (netbsd-9 pullup #1954,
+    netbsd-10 #1118). "-amx-tile" also drops XTILE_CFG/XTILE_DATA from the
+    guest's leaf 0xD, so only AMX goes and the rest of -cpu host (AVX-512,
+    AES, ...) stays. Measured on AMX GitHub runners (anyvm runs 47763045678
+    and 47768317896): 61 of 62 first-try boots with the mask, 0 of 8
+    without -- those all needed the 180s first-boot timeout + qemu64 retry.
+    Masking a feature the host lacks is a no-op. The property exists since
+    QEMU 7.0; older QEMU rejects it but never exposes AMX state either, so
+    it is skipped there, and on an unknown version (the qemu64 retry is
+    still the fallback). The version is probed only for affected releases.
+    8.x sizes the area the same way (netbsd-8 identcpu.c: "if (descs[2] >
+    512) x86_fpu_save_size = descs[2];") and was never fixed; no 8.x image
+    has shipped, so it is listed from the source alone.
+    """
+    if os_name != "netbsd" or release not in NETBSD_AMX_XSAVE_RELEASES:
+        return ""
+    qver = qemu_version(qemu_bin)
+    if qver is None or qver < (7, 0):
+        return ""
+    return ",-amx-tile"
+
 def qemu_help_lists(qemu_bin, option, needle):
     """True when `qemu_bin <option> help` mentions needle (stdout or stderr,
     any exit code; bounded like every other QEMU probe)."""
@@ -12563,6 +12597,16 @@ def _main(status_holder):
                         log("Nested AMD KVM detected: dropping the AVX512 family "
                             "from -cpu host (works around guest SIGSEGV/panic; "
                             "pass --cpu-type to override)")
+                    # Pre-9.5/10.2 NetBSD panics on AMX hosts; see
+                    # netbsd_amx_mask(). --cpu-type overrides.
+                    amx_mask = netbsd_amx_mask(config['os'], config['release'], qemu_bin)
+                    if amx_mask:
+                        cpu_opts += amx_mask
+                        debuglog(config['debug'],
+                                 "NetBSD {}: masking AMX from -cpu host "
+                                 "(pre-9.5/10.2 kernels overflow the FPU "
+                                 "save area on AMX hosts)".format(
+                                     config['release']))
             else:
                 cpu_opts = "host,+rdrand,+rdseed"
                 if accel == "whpx":
