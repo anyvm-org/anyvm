@@ -17,11 +17,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# All FreeBSD releases now ship from anyvm-org/freebsd-builder (>= v2.2.9, the
+# All FreeBSD releases now ship from anyvm-org/freebsd-builder (>= v2.3.0, the
 # DEFAULT_BUILDER_VERSIONS["freebsd"] pin in anyvm.py), which publishes the full
-# 10.4 -> 15.1 matrix on x86_64 and 12.4 -> 15.1 on aarch64 / riscv64 /
-# powerpc64. Every image has a UFS root except 15.0-zfs / 15.1-zfs (x86_64,
-# aarch64, riscv64; no powerpc64) and the desktops, which keep ZFS; the
+# 10.4 -> 15.1 matrix on x86_64, 12.4 -> 15.1 on aarch64 / riscv64 /
+# powerpc64, and 14.5 + 15.1 on ppc64le. Every image has a UFS root except
+# 15.0-zfs / 15.1-zfs (x86_64, aarch64, riscv64; no powerpc64 / ppc64le) and
+# the desktops, which keep ZFS; the
 # -zfs releases run the same legs as their plain release. The old "current vs vmactions-legacy-fallback" split is gone --
 # anyvm fetches every release from anyvm-org for builder >= 2.0.0. Sync
 # support per the builder's verified table.md:
@@ -48,6 +49,10 @@ concurrency:
 #   powerpc64                -> nfs + scp (base only; no powerpc64 pkg repo). No
 #                               12.4 (12.x panics under QEMU pseries -- needs
 #                               16M large pages the host can't back).
+#   ppc64le (14.5 / 15.1)    -> nfs + scp + tar (base only; no powerpc64le pkg
+#                               repo). The builder skips 13.2-14.4 and 15.0:
+#                               their loader is not padded against the SLOF
+#                               program-header bug of QEMU < 11.1.
 jobs:
   # x86_64 + aarch64. Every release now has both arches. aarch64 runs on the
   # x86 runner (TCG) and the native arm runner; amd64 on the x86 runner only.
@@ -182,6 +187,36 @@ jobs:
       matrix:
         release: ["13.2", "13.3", "13.4", "13.5", "14.0", "14.1", "14.2", "14.3", "14.4", "14.5", "15.0", "15.1"]
         arch: ["powerpc64"]
+        runs: ["ubuntu-26.04"]
+        sync: ["nfs", "scp", "tar"]
+
+
+    uses: ./.github/workflows/testrun.yml
+    secrets: inherit
+    with:
+      runs: ${{ matrix.runs }}
+      os: freebsd
+      release: ${{ matrix.release }}
+      arch: ${{ matrix.arch }}
+      sync: ${{ matrix.sync }}
+
+
+  # ppc64le: nfs + scp + tar (base only), 14.5 and 15.1 only. Same pseries
+  # TCG guest as powerpc64, so the same Linux-runner-only reasoning applies.
+  testppc64le:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=freebsd]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+             ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["14.5", "15.1"]
+        arch: ["ppc64le"]
         runs: ["ubuntu-26.04"]
         sync: ["nfs", "scp", "tar"]
 

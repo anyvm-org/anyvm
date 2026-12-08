@@ -156,7 +156,7 @@ NT_TELNET_OSES = ("reactos", "libernt")
 
 
 DEFAULT_BUILDER_VERSIONS = {
-    "freebsd": "2.2.9",
+    "freebsd": "2.3.0",
     "hardenedbsd": "2.0.1",
     "hyprbsd": "2.0.3",
     "openbsd": "2.1.1",
