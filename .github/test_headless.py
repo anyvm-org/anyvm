@@ -336,7 +336,7 @@ class QemuStatusTests(unittest.TestCase):
     def test_effective_acceleration_for_fixed_tcg_machines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "vm.json")
-            for arch in ("", "riscv64", "sparc64", "armv7", "loongarch64"):
+            for arch in ("", "riscv64", "sparc64", "armv7", "loongarch64", "powerpc", "alpha"):
                 with self.subTest(arch=arch):
                     status = self.make_status(path, arch)
                     status.booted(mock.Mock(pid=42), QemuSupervisorTests.command)
@@ -718,7 +718,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.assertEqual(image_opens, [mock.call(str(self.image), "rb")])
 
     def test_require_accel_rejects_tcg_only_architectures_before_host_checks(self):
-        for arch in ("riscv64", "sparc64", "armv7", "loongarch64"):
+        for arch in ("riscv64", "sparc64", "armv7", "loongarch64", "powerpc", "alpha"):
             with self.subTest(arch=arch):
                 self.assert_cli_error(
                     ("--require-accel", "--arch", arch),
@@ -896,6 +896,253 @@ class MainHeadlessTests(unittest.TestCase):
         argv = self.dry_run("--arch", "riscv64", "--seed", str(self.seed), "--vnc", "off",
                            os_name="netbsd")
         self.assert_seed(argv, "if=none,id=seed0,readonly=on", "virtio-blk-device,drive=seed0")
+
+    # The profiles netbsd-builder writes for its 11.1 macppc and alpha images.
+    PPC_PROFILE = {"machine_type": "mac99", "cpu_cap": 1, "mem_cap_mb": 256,
+                   "bios_asset": "openbios-ppc", "prom_env": ["boot-device=hd:3,\\NETBSD."]}
+    ALPHA_PROFILE = {"machine_type": "clipper", "cpu_cap": 1,
+                     "kernel_asset": "netbsd-11.1-alpha-kernel", "kernel_append": "root=/dev/wd0a"}
+    PPC_BIOS_URL = "https://github.com/anyvm-org/netbsd-builder/releases/download/v2.9.0/openbios-ppc"
+
+    def netbsd_image(self, arch, **changes):
+        profile = dict(self.PPC_PROFILE if arch == "powerpc" else self.ALPHA_PROFILE)
+        for key, value in changes.items():
+            if value is None:
+                profile.pop(key, None)
+            else:
+                profile[key] = value
+        directory, _ = self.release_image("netbsd", "11.1-" + arch, profile)
+        return directory
+
+    def test_netbsd_powerpc_and_alpha_launch_options(self):
+        for arch, asset, cpu, mem in (("powerpc", "openbios-ppc", "G4", "256"),
+                                      ("alpha", "netbsd-11.1-alpha-kernel", "ev67", "1024")):
+            with self.subTest(arch=arch):
+                directory = self.netbsd_image(arch)
+                (directory / asset).write_bytes(b"boot asset")
+                argv = self.dry_run("--builder", "2.9.0", "--release", "11.1", "--arch", arch,
+                                    "--cpu", "4", "--mem", "1024", "--cpu-type", cpu,
+                                    "--seed", str(self.seed), "--vnc", "off",
+                                    os_name="netbsd", local=False)
+                machine = "mac99" if arch == "powerpc" else "clipper"
+                self.assertEqual(self.options(argv, "-machine"), [machine + ",graphics=off"])
+                self.assertEqual(self.options(argv, "-smp"), ["1"])
+                self.assertEqual(self.options(argv, "-m"), [mem])
+                self.assertEqual(self.options(argv, "-cpu"), [cpu])
+                self.assertEqual(self.options(argv, "-drive")[0], "file={},format=qcow2,if=ide,index=0"
+                                 .format(directory / "netbsd-11.1-{}.qcow2".format(arch)))
+                self.assert_seed(argv, "if=ide,index=1,media=cdrom,readonly=on", None)
+                self.assertFalse([arg for arg in argv if "rng" in arg or "usb" in arg or "audio" in arg])
+                if arch == "powerpc":
+                    self.assertEqual(self.options(argv, "-bios"), [str(directory / asset)])
+                    self.assertEqual(self.options(argv, "-prom-env"), ["boot-device=hd:3,\\NETBSD."])
+                    self.assertEqual(self.options(argv, "-kernel"), [])
+                else:
+                    self.assertEqual(self.options(argv, "-kernel"), [str(directory / asset)])
+                    self.assertEqual(self.options(argv, "-append"), ["root=/dev/wd0a"])
+                    self.assertEqual(self.options(argv, "-bios"), [])
+                argv = self.dry_run("--builder", "2.9.0", "--release", "11.1", "--arch", arch,
+                                    "--vnc", "off", os_name="netbsd", local=False)
+                self.assertEqual(self.options(argv, "-cpu"), [])
+
+    def test_netbsd_powerpc_dry_run_takes_the_asset_from_the_cache(self):
+        self.netbsd_image("powerpc")
+        cached = self.root / "cache" / "netbsd" / "v2.9.0" / "openbios-ppc"
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"cached firmware")
+        argv = self.dry_run("--builder", "2.9.0", "--release", "11.1", "--arch", "powerpc",
+                            "--cache-dir", str(self.root / "cache"), "--vnc", "off",
+                            os_name="netbsd", local=False)
+        self.assertEqual(self.options(argv, "-bios"), [str(cached)])
+        cached.unlink()
+        code, _, stderr = self.invoke("--dry-run", "--builder", "2.9.0", "--release", "11.1",
+                                      "--arch", "powerpc", "--vnc", "off", os_name="netbsd")
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr, "Error: --dry-run needs the local launch asset {}.\n".format(
+            self.data_dir / "netbsd" / "v2.9.0" / "openbios-ppc"))
+
+    def test_netbsd_powerpc_and_alpha_reject_malformed_profiles(self):
+        bad_name = ("Guest profile names {!r} as {} -- not a release asset name; the builder "
+                    "release is malformed, re-check netbsd-11.1-{}.profile.json")
+        firmware, kernel = "the firmware the image boots on", "the kernel the image boots"
+        bad_prom = ("Guest profile prom_env must be a list of name=value strings -- the builder "
+                    "release is malformed; re-check netbsd-11.1-powerpc.profile.json")
+        bad_append = ("Guest profile names kernel_asset netbsd-11.1-alpha-kernel but no "
+                      "kernel_append -- the builder release is malformed; re-check "
+                      "netbsd-11.1-alpha.profile.json")
+        cases = []
+        for name in ("sub/openbios-ppc", "sub\\openbios-ppc", "..", ".hidden", "D:firmware.bin",
+                     "openbios-ppc?download=1", "openbios-ppc#copy", ["openbios-ppc"]):
+            cases.append(("powerpc", {"bios_asset": name},
+                          bad_name.format(name, firmware, "powerpc")))
+        cases.append(("alpha", {"kernel_asset": "../netbsd-kernel"},
+                      bad_name.format("../netbsd-kernel", kernel, "alpha")))
+        for prom_env in ("boot-device=hd:3", {}, ["=bad"], ["boot-device"], [3]):
+            cases.append(("powerpc", {"prom_env": prom_env}, bad_prom))
+        for append in (["root=/dev/wd0a"], "   ", None):
+            cases.append(("alpha", {"kernel_append": append}, bad_append))
+        cases.append(("alpha", {"kernel_asset": None},
+                      "netbsd-11.1-alpha needs its kernel asset (profile kernel_asset): QEMU "
+                      "clipper has no firmware that boots from the disk."))
+        for arch, changes, expected in cases:
+            with self.subTest(arch=arch, changes=changes):
+                directory = self.netbsd_image(arch, **changes)
+                (directory / "openbios-ppc").write_bytes(b"firmware")
+                (directory / "netbsd-11.1-alpha-kernel").write_bytes(b"kernel")
+                code, _, stderr = self.invoke("--dry-run", "--builder", "2.9.0", "--release", "11.1",
+                                              "--arch", arch, "--vnc", "off", os_name="netbsd")
+                self.assertEqual((code, stderr), (1, "Error: {}\n".format(expected)))
+        self.launch.assert_not_called()
+
+    def test_netbsd_powerpc_without_prom_env_or_bios_asset(self):
+        directory = self.netbsd_image("powerpc", prom_env=None, bios_asset=None)
+        argv = self.dry_run("--builder", "2.9.0", "--release", "11.1", "--arch", "powerpc",
+                            "--vnc", "off", os_name="netbsd", local=False)
+        self.assertEqual(self.options(argv, "-prom-env"), [])
+        self.assertEqual(self.options(argv, "-bios"), [])
+        self.assertFalse((directory / "openbios-ppc").exists())
+
+    def test_powerpc_and_alpha_profile_fields_are_ignored_on_other_arches(self):
+        self.release_image("netbsd", "11.1", {
+            "bios_asset": ["bad"], "kernel_asset": ["bad"], "kernel_append": [],
+            "prom_env": "bad"})
+        argv = self.dry_run("--builder", "2.9.0", "--release", "11.1", "--vnc", "off",
+                            os_name="netbsd", local=False)
+        for option in ("-bios", "-kernel", "-append", "-prom-env"):
+            self.assertEqual(self.options(argv, option), [], option)
+
+    def run_to_launch(self, arch, *args):
+        """Run a real (not --dry-run) start up to launch_qemu() and return
+        (exit code, stderr, the argv QEMU would have been started with)."""
+        launched = []
+
+        def stop_at_launch(command, *rest, **kwargs):
+            launched.append(command)
+            raise OSError("stopped at launch")
+
+        self.launch.side_effect = stop_at_launch
+        code, _, stderr = self.invoke("--builder", "2.9.0", "--release", "11.1", "--arch", arch,
+                                      "--ssh-port", "off", "--vnc", "off", *args, os_name="netbsd")
+        return code, stderr, launched[0] if launched else None
+
+    @staticmethod
+    def leftovers(*directories):
+        return [name for directory in directories if directory.exists()
+                for name in os.listdir(directory) if name.endswith(".part")]
+
+    def fake_download(self, url_expected, content, result=True):
+        def download(url, dest, debug=False):
+            self.assertEqual(url, url_expected)
+            if content is not None:
+                Path(dest).write_bytes(content)
+            return result
+        return download
+
+    def test_netbsd_profile_asset_download_outcomes(self):
+        could_not = ("Error: Could not download openbios-ppc from anyvm-org/netbsd-builder v2.9.0 "
+                     "(the firmware the image boots on).\n")
+        for content, result, published in ((b"OPENBIOS", True, True), (b"O", False, False),
+                                           (b"", True, False), (None, True, False)):
+            with self.subTest(content=content, result=result):
+                directory = self.netbsd_image("powerpc")
+                asset = directory / "openbios-ppc"
+                if asset.exists():
+                    asset.unlink()
+                self.patch(AV, "download_file", self.fake_download(self.PPC_BIOS_URL, content, result))
+                code, stderr, argv = self.run_to_launch("powerpc")
+                self.assertEqual(code, 1)
+                self.assertEqual(self.leftovers(directory), [])
+                if published:
+                    self.assertEqual(stderr, "Error: Failed to start QEMU: stopped at launch\n")
+                    self.assertEqual(asset.read_bytes(), b"OPENBIOS")
+                    self.assertEqual(self.options(argv, "-bios"), [str(asset)])
+                else:
+                    self.assertEqual(stderr, could_not)
+                    self.assertFalse(asset.exists())
+
+    def test_netbsd_alpha_kernel_is_downloaded_and_booted(self):
+        directory = self.netbsd_image("alpha")
+        kernel = directory / "netbsd-11.1-alpha-kernel"
+        self.patch(AV, "download_file", self.fake_download(
+            "https://github.com/anyvm-org/netbsd-builder/releases/download/v2.9.0/"
+            "netbsd-11.1-alpha-kernel", b"KERNEL"))
+        code, stderr, argv = self.run_to_launch("alpha")
+        self.assertEqual((code, stderr), (1, "Error: Failed to start QEMU: stopped at launch\n"))
+        self.assertEqual(kernel.read_bytes(), b"KERNEL")
+        self.assertEqual(self.options(argv, "-kernel"), [str(kernel)])
+        self.assertEqual(self.options(argv, "-append"), ["root=/dev/wd0a"])
+        self.assertEqual(self.leftovers(directory), [])
+
+    def test_netbsd_profile_asset_through_the_cache(self):
+        cache = self.root / "cache"
+        cache_dir = cache / "netbsd" / "v2.9.0"
+        could_not = ("Error: Could not download openbios-ppc from anyvm-org/netbsd-builder v2.9.0 "
+                     "(the firmware the image boots on).\n")
+        real_copy2 = AV.shutil.copy2
+
+        def copy_cut_short(source, dest):
+            Path(dest).write_bytes(b"O")
+            raise OSError("copy cut short")
+
+        def replace_denied(source, dest):
+            raise PermissionError("rename denied")
+
+        # (cached before the run, download, copy2, os.replace, expected data file)
+        cases = (
+            (None, self.fake_download(self.PPC_BIOS_URL, b"OPENBIOS"), real_copy2, None, b"OPENBIOS"),
+            (b"CACHED", self.forbidden("download_file"), real_copy2, None, b"CACHED"),
+            (None, self.fake_download(self.PPC_BIOS_URL, b"O", False), real_copy2, None, None),
+            (b"CACHED", self.forbidden("download_file"), copy_cut_short, None, None),
+            (b"CACHED", self.forbidden("download_file"), real_copy2, replace_denied, None),
+        )
+        for index, (cached, download, copy2, replace, expected) in enumerate(cases):
+            with self.subTest(case=index):
+                directory = self.netbsd_image("powerpc")
+                asset = directory / "openbios-ppc"
+                cached_asset = cache_dir / "openbios-ppc"
+                for path in (asset, cached_asset):
+                    if path.exists():
+                        path.unlink()
+                if cached is not None:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    cached_asset.write_bytes(cached)
+                with mock.patch.object(AV, "download_file", download), \
+                        mock.patch.object(AV.shutil, "copy2", copy2), \
+                        mock.patch.object(AV.os, "replace", replace or os.replace):
+                    code, stderr, argv = self.run_to_launch("powerpc", "--cache-dir", str(cache))
+                self.assertEqual(code, 1)
+                self.assertEqual(self.leftovers(directory, cache_dir), [])
+                if expected is None:
+                    self.assertEqual(stderr, could_not)
+                    self.assertFalse(asset.exists())
+                else:
+                    self.assertEqual(stderr, "Error: Failed to start QEMU: stopped at launch\n")
+                    self.assertEqual(asset.read_bytes(), expected)
+                    self.assertEqual(cached_asset.read_bytes(), expected)
+                    self.assertEqual(self.options(argv, "-bios"), [str(asset)])
+                if cached is not None:
+                    self.assertEqual(cached_asset.read_bytes(), cached)
+
+    def test_status_file_may_not_name_a_boot_asset(self):
+        cache = self.root / "cache"
+        for root in (self.data_dir, cache):
+            for name, what in (("openbios-ppc", "a VM boot asset"),
+                               ("openbios-sparc64.elf", "a VM boot asset"),
+                               ("RISCOS.IMG", "a VM boot asset"),
+                               ("netbsd-11.1-alpha-kernel", "a VM kernel"),
+                               ("netbsd-11.0-microvm-kernel", "a VM kernel")):
+                with self.subTest(root=root.name, name=name):
+                    target = root / "netbsd" / "v2.9.0" / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(b"keep")
+                    code, _, stderr = self.invoke("--builder", "2.9.0", "--release", "11.1",
+                                                  "--arch", "powerpc", "--cache-dir", str(cache),
+                                                  "--status-file", str(target), os_name="netbsd")
+                    self.assertEqual((code, stderr), (1, "Error: --status-file conflicts with {} at {}.\n"
+                                                      .format(what, target)))
+                    self.assertEqual(target.read_bytes(), b"keep")
+        self.find_qemu.assert_not_called()
+        self.launch.assert_not_called()
 
     def test_seed_rejects_armv7_before_host_checks(self):
         self.assert_cli_error(("--arch", "armv7", "--seed", str(self.seed)),

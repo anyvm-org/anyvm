@@ -19,8 +19,10 @@ concurrency:
 
 # Releases anyvm can fetch and run: 9.0 / 9.1 / 9.2 / 9.3 / 9.4 / 9.5 / 10.0 /
 # 10.1 / 10.2 / 11.0 / 11.1 from anyvm-org/netbsd-builder. aarch64 ships for
-# every release (9.0+); riscv64 only on 11.x; 11.0-microvm / 11.1-microvm are
-# the x86_64 fast-boot variants (see the testmicrovm job below).
+# every release (9.0+); riscv64 only on 11.x; i386 on 10.2 / 11.0 / 11.1;
+# powerpc (macppc) on 11.0 / 11.1 and alpha only on 11.1; 11.0-microvm /
+# 11.1-microvm are the x86_64 fast-boot variants (see the testmicrovm job
+# below).
 # Sync: x86_64 / aarch64 / riscv64 run every backend (sshfs uses NetBSD's
 # base mount_psshfs; nfs is the user-space nfsd via its port-111 portmapper,
 # bound with sudo on the runner; sys-nfs the host kernel server).
@@ -129,6 +131,34 @@ jobs:
       arch: ${{ matrix.arch }}
       sync: ${{ matrix.sync }}
 
+  # i386 (32-bit x86, QEMU pc on qemu-system-i386) ships for 10.2 / 11.0 /
+  # 11.1 with the same package set as x86_64, so every sync backend runs.
+  testi386:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=netbsd]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+             ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["10.2", "11.0", "11.1"]
+        arch: ["i386"]
+        runs: ["ubuntu-26.04"]
+        sync: ["sshfs", "nfs", "sys-nfs", "scp", "rsync", "tar"]
+
+    uses: ./.github/workflows/testrun.yml
+    secrets: inherit
+    with:
+      runs: ${{ matrix.runs }}
+      os: netbsd
+      release: ${{ matrix.release }}
+      arch: ${{ matrix.arch }}
+      sync: ${{ matrix.sync }}
+
   # riscv64 (QEMU virt + u-boot/EDK2) ships only for 11.x -- the riscv port
   # does not exist on the netbsd-9 / netbsd-10 branches.
   testriscv64:
@@ -189,6 +219,63 @@ jobs:
             sync: "rsync"
           - release: "11.1"
             sync: "rsync"
+
+    uses: ./.github/workflows/testrun.yml
+    secrets: inherit
+    with:
+      runs: ${{ matrix.runs }}
+      os: netbsd
+      release: ${{ matrix.release }}
+      arch: ${{ matrix.arch }}
+      sync: ${{ matrix.sync }}
+
+  # powerpc (NetBSD/macppc on QEMU mac99, TCG, 1 CPU / 256 MB; 11.0 and
+  # 11.1) and alpha (QEMU clipper, TCG; 11.1 only). macppc boots on the
+  # OpenBIOS its builder publishes (profile "bios_asset"); alpha boots the
+  # kernel its builder publishes (profile "kernel_asset"), as clipper has no
+  # SRM console.
+  testpowerpc:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=netbsd]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+             ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["11.0", "11.1"]
+        arch: ["powerpc"]
+        runs: ["ubuntu-26.04"]
+        sync: ["sshfs", "nfs", "sys-nfs", "scp", "rsync", "tar"]
+
+    uses: ./.github/workflows/testrun.yml
+    secrets: inherit
+    with:
+      runs: ${{ matrix.runs }}
+      os: netbsd
+      release: ${{ matrix.release }}
+      arch: ${{ matrix.arch }}
+      sync: ${{ matrix.sync }}
+
+  testalpha:
+    if: >-
+      ${{ github.event_name != 'push'
+          || (
+               ( !contains(github.event.head_commit.message, '[testos=')
+                 || contains(github.event.head_commit.message, '[testos=netbsd]') )
+            && ( !contains(github.event.head_commit.message, '[testhost=')
+                 || contains(github.event.head_commit.message, '[testhost=linux') )
+             ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ["11.1"]
+        arch: ["alpha"]
+        runs: ["ubuntu-26.04"]
+        sync: ["sshfs", "nfs", "sys-nfs", "scp", "rsync", "tar"]
 
     uses: ./.github/workflows/testrun.yml
     secrets: inherit

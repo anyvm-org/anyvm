@@ -246,6 +246,11 @@ OPENBIOS_SPARC64_ASSET = "openbios-sparc64.elf"
 # release, like every other pinned asset.
 RISCOS_ROM_ASSET = "RISCOS.IMG"
 
+# The OpenBIOS netbsd-builder publishes for its macppc images. The launch
+# takes the name from the guest profile (bios_asset); this constant only lets
+# protect_cached_status_path() refuse it before the profile is read.
+OPENBIOS_PPC_ASSET = "openbios-ppc"
+
 # Pinned aarch64 UEFI firmware. WHY: edk2-stable202511 added FEAT_LPA2
 # support to ArmMmuLib, and ArmConfigureMmu() now programs TCR_EL1 with
 # DS=1 / T0SZ=12 BEFORE switching TTBR0 -- while ArmVirtQemu is still
@@ -2926,7 +2931,8 @@ Options:
   --release <ver>        OS Release version (e.g., 15.0, 7.4).
                          If invalid or omitted, tries to detect from available releases.
   --arch <arch>          Architecture: x86_64, i386, aarch64, riscv64, sparc64, powerpc64,
-                         s390x, armv7 or loongarch64. Default: Host architecture.
+                         powerpc, s390x, armv7, loongarch64 or alpha.
+                         Default: Host architecture.
                          Single-arch guests override the host default: reactos
                          is i386, riscos is armv7, redox is x86_64.
   --mem <MB>             Memory size in MB (Default: 4096 when the host
@@ -4203,7 +4209,10 @@ def protect_cached_status_path(status_path, config, working_dir):
     directory, filename = os.path.split(os.path.normcase(status_path))
     directory = os.path.normcase(os.path.realpath(directory))
     os_name = os.path.normcase(config['os'])
-    if not os_name or not filename.startswith(os_name + "-"):
+    # Boot assets published under a fixed name rather than the <os>- prefix.
+    boot_assets = [os.path.normcase(name) for name in
+                   (OPENBIOS_PPC_ASSET, OPENBIOS_SPARC64_ASSET, RISCOS_ROM_ASSET)]
+    if not os_name or not (filename.startswith(os_name + "-") or filename in boot_assets):
         return
     for root in (working_dir, config['cachedir']):
         if not root:
@@ -4212,6 +4221,8 @@ def protect_cached_status_path(status_path, config, working_dir):
         if directory != os_dir and not (
                 os.path.dirname(directory) == os_dir and os.path.basename(directory).startswith("v")):
             continue
+        if filename in boot_assets:
+            fatal("--status-file conflicts with a VM boot asset at {}.".format(status_path))
         for suffix, other_name in (
                 ("-host.id_rsa", "the VM SSH private key"),
                 ("-id_rsa.pub", "the VM SSH public key"),
@@ -4221,7 +4232,8 @@ def protect_cached_status_path(status_path, config, working_dir):
                 (".qemu.log", "the QEMU log"),
                 (".vncproxy.log", "the VNC proxy log"),
                 (".remote", "the VNC tunnel URL"),
-                (".fd", "a QEMU launch file")):
+                (".fd", "a QEMU launch file"),
+                ("-kernel", "a VM kernel")):
             if suffix in ("-host.id_rsa", "-id_rsa.pub") and (config['ssh_disabled'] or config['qcow2']):
                 continue
             if filename.endswith(suffix):
@@ -4286,7 +4298,8 @@ class _QemuStatus:
         # Use the actual launch arguments, including a retry's rewritten
         # machine option. These fixed machine types use TCG even when host
         # accelerator detection selected hardware for the CPU defaults.
-        if self.data["arch"] in ("riscv64", "sparc64", "armv7", "loongarch64"):
+        if self.data["arch"] in ("riscv64", "sparc64", "armv7", "loongarch64",
+                                 "powerpc", "alpha"):
             return "tcg"
         machine = next((value for flag, value in zip(command, command[1:])
                         if flag == "-machine"), "")
@@ -5123,6 +5136,13 @@ def qemu_binary_name(arch):
         return "qemu-system-arm"
     if arch == "sparc64":
         return "qemu-system-sparc64"
+    if arch == "powerpc":
+        # 32-bit PowerPC (NetBSD/macppc on the mac99 machine).
+        return "qemu-system-ppc"
+    if arch == "alpha":
+        # NetBSD/alpha on the clipper machine; ships in qemu-system-misc on
+        # Debian/Ubuntu.
+        return "qemu-system-alpha"
     if arch in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
         # QEMU ships powerpc64 (big-endian) and powerpc64le (little-endian)
         # under the same qemu-system-ppc64 binary; -M pseries + -cpu picks
@@ -5131,8 +5151,9 @@ def qemu_binary_name(arch):
     if arch == "s390x":
         return "qemu-system-s390x"
     if arch == "i386":
-        # 32-bit x86 guests (Debian GNU/Hurd hurd-i386). Ships in the same
-        # qemu-system-x86 package as qemu-system-x86_64 on Debian/Ubuntu.
+        # 32-bit x86 guests (ReactOS, Debian GNU/Hurd hurd-i386, NetBSD/i386).
+        # Ships in the same qemu-system-x86 package as qemu-system-x86_64 on
+        # Debian/Ubuntu.
         return "qemu-system-i386"
     return "qemu-system-x86_64"
 
@@ -5177,8 +5198,10 @@ def apt_qemu_package(arch):
         return "qemu-system-arm"
     if arch == "sparc64":
         return "qemu-system-sparc"
-    if arch in ("powerpc64", "powerpc64le", "ppc64", "ppc64le"):
+    if arch in ("powerpc", "powerpc64", "powerpc64le", "ppc64", "ppc64le"):
         return "qemu-system-ppc"
+    if arch == "alpha":
+        return "qemu-system-misc"
     if arch == "s390x":
         return "qemu-system-s390x"
     return "qemu-system-x86"
@@ -8505,7 +8528,8 @@ def find_dry_run_image(config, working_dir_os, arch_specified):
     preferred_builder = requested_builder or DEFAULT_BUILDER_VERSIONS.get(os_name)
     preferred_arch = config['arch']
     archs = (preferred_arch, "aarch64", "armv7", "i386", "loongarch64", "riscv64",
-             "s390x", "sparc64", "powerpc64", "powerpc64le", "ppc64", "ppc64le")
+             "s390x", "sparc64", "powerpc64", "powerpc64le", "ppc64", "ppc64le",
+             "powerpc", "alpha")
     os_prefix = os_name + "-"
     release_requested = config['release']
     candidates = []
@@ -9828,7 +9852,8 @@ def _main(status_holder):
 
     # These machine branches always use TCG, so no image or QEMU probe is
     # needed to know their final accelerator.
-    if config['require_accel'] and config['arch'] in ("riscv64", "sparc64", "armv7", "loongarch64"):
+    if config['require_accel'] and config['arch'] in ("riscv64", "sparc64", "armv7", "loongarch64",
+                                                      "powerpc", "alpha"):
         fail_required_accel(host_arch, config['arch'])
 
     # RISC OS is Linux x86_64 only, and it is worth saying so HERE rather than
@@ -10867,6 +10892,105 @@ def _main(status_holder):
                   "boot without its kernel asset).".format(
                       kernel_asset, builder_repo, config['builder']))
 
+    def publish_profile_asset(fill, dest):
+        """Run fill(part) to produce dest's content in dest + ".part", and
+        rename it into place only when fill reports success and the file is
+        not empty. download_file() writes its destination directly and can
+        leave a partial file behind when it gives up, and a copy can be cut
+        short; either would pass the os.path.exists() checks below as the
+        asset on every later run."""
+        part = dest + ".part"
+        try:
+            ok = bool(fill(part)) and os.path.isfile(part) and os.path.getsize(part) > 0
+            if ok:
+                os.replace(part, dest)
+        except OSError as exc:
+            debuglog(config['debug'], "Could not write {}: {}".format(dest, exc))
+            ok = False
+        if not ok:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        return ok
+
+    def fetch_profile_asset(asset, what):
+        """A file the guest profile names that the image's builder publishes
+        beside the image: fetched from that builder's release at the image's
+        own version, through --cache-dir like the assets above."""
+        # A release asset name is a plain file name; anything else (a path,
+        # a Windows drive prefix, a URL delimiter) would reach outside the
+        # version directory or change the download URL.
+        if not isinstance(asset, str) or not re.match(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z", asset):
+            fatal("Guest profile names {!r} as {} -- not a release asset "
+                  "name; the builder release is malformed, re-check "
+                  "{}.profile.json".format(asset, what, vm_name))
+        path = os.path.join(output_dir, asset)
+        if config['dry_run']:
+            return dry_run_asset(path, asset)
+        if not os.path.exists(path):
+            if not config['builder']:
+                fatal("{} needs {} ({}) from its builder release, but no "
+                      "builder version was resolved (pass --builder).".format(
+                          vm_name, asset, what))
+            url = "https://github.com/{}/releases/download/v{}/{}".format(
+                builder_repo, str(config['builder']).lstrip("v"), asset)
+            if config.get('cachedir'):
+                cache_output_dir = os.path.join(
+                    config['cachedir'], os.path.relpath(output_dir, working_dir))
+                if not os.path.exists(cache_output_dir):
+                    os.makedirs(cache_output_dir)
+                cached = os.path.join(cache_output_dir, asset)
+                if not os.path.exists(cached):
+                    debuglog(config['debug'], "{} not in cache, downloading to: {}".format(asset, cached))
+                    publish_profile_asset(
+                        lambda part: download_file(url, part, config['debug']), cached)
+                if os.path.exists(cached):
+                    publish_profile_asset(
+                        lambda part: shutil.copy2(cached, part) or True, path)
+            else:
+                publish_profile_asset(
+                    lambda part: download_file(url, part, config['debug']), path)
+        if not os.path.exists(path):
+            fatal("Could not download {} from {} v{} ({}).".format(
+                asset, builder_repo, config['builder'], what))
+        return path
+
+    # NetBSD/alpha runs on QEMU clipper, which has no SRM console to boot the
+    # disk from, so -- like microvm, on a full PCI machine -- it loads the
+    # kernel its builder publishes (profile "kernel_asset") with the root
+    # named in "kernel_append".
+    direct_kernel_file = None
+    if (config['arch'] == "alpha" and guest_profile
+            and guest_profile.get('kernel_asset')
+            and guest_profile.get('machine_type') != "microvm"):
+        kernel_append = guest_profile.get('kernel_append')
+        if not isinstance(kernel_append, str) or not kernel_append.strip():
+            fatal("Guest profile names kernel_asset {} but no kernel_append "
+                  "-- the builder release is malformed; re-check "
+                  "{}.profile.json".format(guest_profile['kernel_asset'], vm_name))
+        direct_kernel_file = fetch_profile_asset(
+            guest_profile['kernel_asset'], "the kernel the image boots")
+
+    # NetBSD/macppc boots on the OpenBIOS its builder publishes (profile
+    # "bios_asset"): the one QEMU bundled before 11.1 cannot match the boot
+    # disk to the bootpath it gives the kernel, which then finds no root.
+    # Used on every QEMU, so the guest always runs on the firmware its image
+    # was built and verified on.
+    profile_bios_file = None
+    profile_prom_env = []
+    if config['arch'] == "powerpc" and guest_profile:
+        if guest_profile.get('bios_asset'):
+            profile_bios_file = fetch_profile_asset(
+                guest_profile['bios_asset'], "the firmware the image boots on")
+        profile_prom_env = guest_profile.get('prom_env', [])
+        if (not isinstance(profile_prom_env, list)
+                or not all(isinstance(p, str) and re.match(r"[^=]+=", p)
+                           for p in profile_prom_env)):
+            fatal("Guest profile prom_env must be a list of name=value "
+                  "strings -- the builder release is malformed; re-check "
+                  "{}.profile.json".format(vm_name))
+
     vm_user = "user" if config['os'] == "haiku" else "root"
 
     # Ports
@@ -11166,6 +11290,11 @@ def _main(status_holder):
         # it skipped the TCG-only boot-timeout bump (left boot on the 600s
         # default) and the TCG ssh-probe grace (left it at 5s) -- which is what
         # timed out the very slow sparc64 boots in CI.
+        accel = "tcg"
+    elif config['arch'] in ("powerpc", "alpha"):
+        # mac99 (32-bit PowerPC) and clipper (alpha) have no hardware
+        # accelerator on any host anyvm runs on; pinned to TCG for the same
+        # timeout reasons as sparc64 above.
         accel = "tcg"
     elif config['arch'] == "s390x":
         # KVM for s390x exists only on real IBM Z hosts; use it when running
@@ -11761,6 +11890,18 @@ def _main(status_holder):
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if=sd".format(qcow_name)
         ])
+    elif config['arch'] in ("powerpc", "alpha"):
+        # The plain primary-master IDE disk netbsd-builder builds and boots
+        # these images on (mac99's MacIO IDE; clipper's CMD646, the same
+        # controller sparc64 avoids discard on, below). The macppc boot
+        # partition OpenBIOS reads is on this disk, as hd:3. A --seed goes
+        # on primary slave, as on sparc64 (clipper's secondary channel is
+        # disabled).
+        args_qemu.extend([
+            "-drive", "file={},format=qcow2,if=ide,index=0".format(qcow_name)
+        ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_ide_drive])
     elif config['arch'] == "sparc64":
         # QEMU sun4u's CMD646 PCI IDE under TCG loses completion interrupts on
         # TRIM/UNMAP: discard=unmap + detect-zeroes=unmap turn zero-writes into
@@ -12515,6 +12656,43 @@ def _main(status_holder):
         ])
         if riscos_rom_file:
             args_qemu.extend(["-bios", riscos_rom_file])
+    elif config['arch'] == "powerpc":
+        # NetBSD/macppc on QEMU mac99 (G4 + OpenBIOS), TCG only, exactly as
+        # netbsd-builder runs it after the install (base-builder build.py,
+        # the powerpc branch). graphics=off puts OpenBIOS and the kernel
+        # console on the serial port; there is no -vga. OpenBIOS cannot read
+        # FFS, so it loads the kernel from the small ISO9660 boot partition
+        # the builder adds to the disk: the profile's prom_env carries that
+        # boot-device. The macppc kernel panics inside OpenBIOS above 256 MB
+        # and mac99 has one CPU; the profile's mem_cap_mb/cpu_cap apply both.
+        args_qemu.extend([
+            "-machine", "mac99,graphics=off",
+            "-device", "{},netdev=net0".format(net_card),
+        ])
+        if config['cputype']:
+            args_qemu.extend(["-cpu", config['cputype']])
+        for prom_env in profile_prom_env:
+            args_qemu.extend(["-prom-env", prom_env])
+        if profile_bios_file:
+            args_qemu.extend(["-bios", profile_bios_file])
+    elif config['arch'] == "alpha":
+        # NetBSD/alpha on QEMU clipper (21264, built-in PALcode), TCG only.
+        # No SRM console, so the kernel is loaded directly (the profile's
+        # kernel_asset, fetched above) with the root from kernel_append.
+        # graphics=off tells the PALcode to put the console on the serial
+        # port. No -vga none: the builder keeps clipper's VGA adapter,
+        # without which the kernel takes a machine check probing the ISA bus.
+        if not direct_kernel_file:
+            fatal("{} needs its kernel asset (profile kernel_asset): QEMU "
+                  "clipper has no firmware that boots from the disk.".format(vm_name))
+        args_qemu.extend([
+            "-machine", "clipper,graphics=off",
+            "-device", "{},netdev=net0".format(net_card),
+            "-kernel", direct_kernel_file,
+            "-append", guest_profile['kernel_append'],
+        ])
+        if config['cputype']:
+            args_qemu.extend(["-cpu", config['cputype']])
     else:
         # x86_64
         machine_opts = "pc,accel={},hpet=off,smm=off,graphics=on,vmport=off,usb=on".format(accel)
@@ -13040,7 +13218,10 @@ def _main(status_holder):
         # Add audio support if the vnc driver is available (and not in console-only mode).
         # Skipped on sparc64: the sun4u machine has no slot for intel-hda/usb-audio.
         # Skipped on microvm: no PCI/USB bus for either audio device.
-        elif (not is_vnc_console and config['arch'] != "sparc64"
+        # Skipped on powerpc/alpha: their images are console-only
+        # (graphics=off) and were never built or verified with either device.
+        elif (not is_vnc_console
+                and config['arch'] not in ("sparc64", "powerpc", "alpha")
                 and check_qemu_audio_backend(qemu_bin, "vnc")):
             if config['arch'] == "aarch64":
                  # Use usb-audio on aarch64 to avoid intel-hda driver issues
@@ -13065,8 +13246,11 @@ def _main(status_holder):
 
         # Use appropriate input devices for better VNC support. sparc64 (sun4u)
         # has no USB controller, so usb-tablet would fail to attach; skip it (the
-        # console is serial anyway). Same for microvm (no USB bus at all).
-        if (not is_vnc_console and config['arch'] != "sparc64"
+        # console is serial anyway). Same for microvm (no USB bus at all),
+        # and for powerpc/alpha: clipper has no USB controller, and both
+        # images are console-only (graphics=off).
+        if (not is_vnc_console
+                and config['arch'] not in ("sparc64", "powerpc", "alpha")
                 and not microvm_kernel_file):
             if config['arch'] == "aarch64":
                 args_qemu.extend(["-device", "usb-kbd", "-device", "virtio-tablet-pci"])
@@ -13123,8 +13307,10 @@ def _main(status_holder):
     # armv7 is raspi2b, which has no PCI bus at all -- a blunter version of
     # the sparc64 case: QEMU aborts at launch rather than merely confusing
     # the guest.
+    # powerpc (mac99) and alpha (clipper): netbsd-builder builds and verifies
+    # both images with no rng device (profile "rng": "none").
     if (config['os'] not in ("solaris",) + NT_TELNET_OSES
-            and config['arch'] not in ("sparc64", "armv7")):
+            and config['arch'] not in ("sparc64", "armv7", "powerpc", "alpha")):
         if config['arch'] == "s390x":
             rng_dev = "virtio-rng-ccw"
         elif microvm_kernel_file:
@@ -13150,7 +13336,8 @@ def _main(status_holder):
 
     vnc_log_path = os.path.join(output_dir, "{}.vncproxy.log".format(vm_name))
     if status:
-        for launch_path in firmware_paths + [qemu_bin, riscos_rom_file, sparc64_bios_file, microvm_kernel_file]:
+        for launch_path in firmware_paths + [qemu_bin, riscos_rom_file, sparc64_bios_file, microvm_kernel_file,
+                                             direct_kernel_file, profile_bios_file]:
             require_distinct_status_path(config['status_file'], launch_path, "a QEMU launch file")
         require_distinct_status_path(config['status_file'], vnc_log_path, "the VNC proxy log")
         require_distinct_status_path(config['status_file'], vnc_log_path.replace(".vncproxy.log", ".remote"),

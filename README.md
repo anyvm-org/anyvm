@@ -150,6 +150,9 @@ python3 anyvm.py --os freebsd --release 15.1 --arch powerpc64
 
 python3 anyvm.py --os netbsd --release 11.0 --arch sparc64
 python3 anyvm.py --os netbsd --release 11.0 --arch riscv64
+python3 anyvm.py --os netbsd --release 11.1 --arch i386      # also 10.2, 11.0
+python3 anyvm.py --os netbsd --release 11.1 --arch powerpc   # NetBSD/macppc, also 11.0
+python3 anyvm.py --os netbsd --release 11.1 --arch alpha
 python3 anyvm.py --os openbsd --release 7.9 --arch sparc64
 
 python3 anyvm.py --os ubuntu --release 24.04 --arch aarch64
@@ -221,7 +224,7 @@ More examples and tags: https://github.com/anyvm-org/docker
 | HyprBSD<br>[![Test HyprBSD](https://github.com/anyvm-org/anyvm/actions/workflows/hyprbsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/hyprbsd.yml) | ✅ | — | — | — | — | — | — | [![Build HyprBSD](https://github.com/anyvm-org/hyprbsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/hyprbsd-builder) |
 | OPNsense<br>[![Test OPNsense](https://github.com/anyvm-org/anyvm/actions/workflows/opnsense.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/opnsense.yml) | ✅ | — | — | — | — | — | — | [![Build OPNsense](https://github.com/anyvm-org/opnsense-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/opnsense-builder) |
 | OpenBSD<br>[![Test OpenBSD](https://github.com/anyvm-org/anyvm/actions/workflows/openbsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/openbsd.yml) | ✅ | ✅ | ✅ | — | ✅ | — | — | [![Build OpenBSD](https://github.com/anyvm-org/openbsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/openbsd-builder) |
-| NetBSD<br>[![Test NetBSD](https://github.com/anyvm-org/anyvm/actions/workflows/netbsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/netbsd.yml) | ✅ | ✅ | ✅ | — | ✅ | — | — | [![Build NetBSD](https://github.com/anyvm-org/netbsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/netbsd-builder) |
+| NetBSD<br>[![Test NetBSD](https://github.com/anyvm-org/anyvm/actions/workflows/netbsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/netbsd.yml) | ✅ (+i386) | ✅ | ✅ | ✅ (powerpc, 11.0 and 11.1) | ✅ | — | — | [![Build NetBSD](https://github.com/anyvm-org/netbsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/netbsd-builder) |
 | DragonFlyBSD<br>[![Test DragonflyBSD](https://github.com/anyvm-org/anyvm/actions/workflows/dragonflybsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/dragonflybsd.yml) | ✅ | — | — | — | — | — | — | [![Build DragonflyBSD](https://github.com/anyvm-org/dragonflybsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/dragonflybsd-builder) |
 | MidnightBSD<br>[![Test MidnightBSD](https://github.com/anyvm-org/anyvm/actions/workflows/midnightbsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/midnightbsd.yml) | ✅ | — | — | — | — | — | — | [![Build MidnightBSD](https://github.com/anyvm-org/midnightbsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/midnightbsd-builder) |
 | GhostBSD<br>[![Test GhostBSD](https://github.com/anyvm-org/anyvm/actions/workflows/ghostbsd.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/ghostbsd.yml) | ✅ | — | — | — | — | — | — | [![Build GhostBSD](https://github.com/anyvm-org/ghostbsd-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/ghostbsd-builder) |
@@ -239,7 +242,7 @@ More examples and tags: https://github.com/anyvm-org/docker
 | RISC OS<br>[![Test RISC OS](https://github.com/anyvm-org/anyvm/actions/workflows/riscos.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/riscos.yml) | — | ✅ (armv7 only) | — | — | — | — | — | [![Build RISC OS](https://github.com/anyvm-org/riscos-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/riscos-builder) |
 | Redox OS<br>[![Test Redox](https://github.com/anyvm-org/anyvm/actions/workflows/redox.yml/badge.svg)](https://github.com/anyvm-org/anyvm/actions/workflows/redox.yml) | ✅ | — | — | — | — | — | — | [![Build Redox](https://github.com/anyvm-org/redox-builder/actions/workflows/build.yml/badge.svg)](https://github.com/anyvm-org/redox-builder) |
 
-Each column also covers the 32-bit member of its own family, marked in the cell where one exists, rather than earning the table an extra axis. The `x86_64` column covers `i386`: those images run `qemu-system-i386`, which ships in the same QEMU package as the x86_64 emulator, so any host that runs x86_64 guests runs them too. ReactOS is published for `i386` only (`--os reactos` resolves to it on its own); Hurd ships both, and its 32-bit image needs `--arch i386` spelled out. The `aarch64` column likewise covers 32-bit `armv7`, which today means RISC OS and only RISC OS: it is a Raspberry Pi 2 guest running on `qemu-system-arm -M raspi2b`, so unlike the i386 case it is a *different* QEMU binary and a fixed board rather than a configurable machine. `--os riscos` resolves to `armv7` by itself.
+Each column also covers the 32-bit member of its own family, marked in the cell where one exists, rather than earning the table an extra axis. The `x86_64` column covers `i386`: those images run `qemu-system-i386`, which ships in the same QEMU package as the x86_64 emulator, so any host that runs x86_64 guests runs them too. ReactOS is published for `i386` only (`--os reactos` resolves to it on its own); Hurd ships both, and its 32-bit image needs `--arch i386` spelled out, as do NetBSD's (10.2, 11.0 and 11.1). The `aarch64` column likewise covers 32-bit `armv7`, which today means RISC OS and only RISC OS: it is a Raspberry Pi 2 guest running on `qemu-system-arm -M raspi2b`, so unlike the i386 case it is a *different* QEMU binary and a fixed board rather than a configurable machine. `--os riscos` resolves to `armv7` by itself. The `powerpc64` column covers 32-bit `powerpc` the same way, which today means NetBSD/macppc 11.0 and 11.1 on `qemu-system-ppc -M mac99` (`--arch powerpc`). NetBSD 11.1 is also the one `alpha` guest (`qemu-system-alpha -M clipper`, `--arch alpha`); with a single guest it is noted here rather than given a column. Both run under TCG only.
 
 ## 5. Host support
 
@@ -252,7 +255,9 @@ Each column also covers the 32-bit member of its own family, marked in the cell 
 | Windows x86_64 Native | ✅ | — | — | — | — | — | — |
 | Windows x86_64 WSL | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-i386 guests (ReactOS, and Hurd's i386 image) follow the `x86_64 guests` column: they run `qemu-system-i386`, which ships in the same QEMU package as the x86_64 emulator, so any host that runs x86_64 guests runs i386 guests too. On a Windows host anyvm launches them on `qemu-system-x86_64.exe` instead and says so, because Windows QEMU builds WHPX into that binary only.
+32-bit powerpc (NetBSD 11.0 and 11.1) and alpha (NetBSD 11.1) guests follow the `sparc64 guests` column: TCG only, on the hosts marked there.
+
+i386 guests (ReactOS, Hurd's i386 image and NetBSD's i386 images) follow the `x86_64 guests` column: they run `qemu-system-i386`, which ships in the same QEMU package as the x86_64 emulator, so any host that runs x86_64 guests runs i386 guests too. On a Windows host anyvm launches them on `qemu-system-x86_64.exe` instead and says so, because Windows QEMU builds WHPX into that binary only.
 
 LiberNT x86_64 is the one guest that skips KVM on some Linux hosts: when the host is an AMD CPU running as a Hyper-V guest (WSL2, or a Linux VM on Hyper-V or Azure), anyvm runs it under TCG and says so, unless `--cpu-type` is given. Hyper-V's nested AMD-V now and then lets a guest write to CR8 through without the VM exit KVM asked for, KVM then puts its stale value back, and LiberNT's Debug kernel bug-checks on the IRQL mismatch about 30 seconds into every boot. Intel hosts and bare-metal AMD hosts keep KVM.
 
@@ -365,11 +370,12 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
 
 - `--arch <arch>`: Guest architecture.
   - Common values: `x86_64` / `i386` / `aarch64` / `armv7` / `riscv64` / `s390x` /
-    `powerpc64` / `ppc64le` / `sparc64` / `loongarch64`
+    `powerpc64` / `ppc64le` / `sparc64` / `loongarch64` / `powerpc` / `alpha`
   - `i386` is the 32-bit x86 target (`qemu-system-i386`): ReactOS ships only
-    this arch, and Hurd offers it alongside amd64. A `reactos` guest defaults
-    to `i386` because that is all it has; every other guest defaults to the
-    host architecture, so Hurd's 32-bit image needs `--arch i386` spelled out.
+    this arch, Hurd offers it alongside amd64 and NetBSD alongside x86_64
+    (10.2, 11.0 and 11.1). A `reactos` guest defaults to `i386` because that
+    is all it has; every other guest defaults to the host architecture, so
+    Hurd's and NetBSD's 32-bit images need `--arch i386` spelled out.
   - `armv7` is the 32-bit ARM target (`qemu-system-arm`) and today only RISC OS
     uses it. `--os riscos` resolves to it on its own, so the flag is never
     needed. Note the spelling: `arm` is an alias that rewrites to `aarch64`,
@@ -444,6 +450,19 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
     concurrent net+disk DMA -- a live `sshfs`/`nfs` mount drives exactly that
     and wedges the guest, and the 11.0 base image ships no `rsync`. A one-shot
     `scp` avoids both. (sparc64 is headless / console-only on either OS.)
+  - `netbsd --arch powerpc` (NetBSD/macppc on QEMU `mac99`, TCG): anyvm.py
+    boots it on the OpenBIOS from QEMU 11.1, which
+    [netbsd-builder](https://github.com/anyvm-org/netbsd-builder) publishes
+    beside the image as the `openbios-ppc` release asset and anyvm passes via
+    `-bios` (the OpenBIOS bundled with older QEMU cannot match the boot disk
+    to the kernel's bootpath, so the kernel finds no root). The guest gets
+    one CPU and at most 256 MB: mac99 has one CPU, and the macppc kernel
+    panics inside OpenBIOS with more memory. Console only.
+  - `netbsd --arch alpha` (QEMU `clipper`, TCG): clipper has no SRM console
+    to boot the disk from, so anyvm.py loads NetBSD's GENERIC kernel
+    directly, from the `netbsd-<release>-alpha-kernel` release asset
+    netbsd-builder publishes beside the image. One CPU: with more, the
+    guest's sshd intermittently fails to start. Console only.
 
 - `--mem <MB>`: Memory size in MB (default: 4096 when the host has more than 4 GB of RAM, else 2048).
   - Example: `python3 anyvm.py --os freebsd --mem 4096`
@@ -636,7 +655,7 @@ python3 anyvm.py --os alpine --qcow2 /data/alpine.qcow2 --qcow2-sha256 <hex> \
 
 - `--loopback-only`: Bind every host listener (port forwards, SSH, the VNC web console) to `127.0.0.1` only. By default anyvm also listens on the host's private LAN addresses. It also keeps the automatic remote VNC tunnel (the default on a host without a browser) off. Conflicts with `--public`, `--public-vnc`, `--public-ssh` and `--remote-vnc`.
 
-- `--require-accel`: Refuse to run under TCG. anyvm exits with an error when no hardware accelerator (KVM, HVF, WHPX) is usable or when the guest always runs under TCG (riscv64, sparc64, armv7, loongarch64, or a guest this host can only emulate, such as aarch64 on x86_64), and it does not retry under TCG when WHPX fails. Conflicts with `--tcg`.
+- `--require-accel`: Refuse to run under TCG. anyvm exits with an error when no hardware accelerator (KVM, HVF, WHPX) is usable or when the guest always runs under TCG (riscv64, sparc64, armv7, loongarch64, powerpc, alpha, or a guest this host can only emulate, such as aarch64 on x86_64), and it does not retry under TCG when WHPX fails. Conflicts with `--tcg`.
 
 - `--seed <file>`: Attach a file as a read-only raw disk on the same bus as the root disk, typically a cloud-init NoCloud seed ISO labelled `cidata` that holds `user-data` and `meta-data`. The guest has to look for it itself; images that run cloud-init do. Nothing from the host environment is passed in. Not supported for RISC OS (armv7).
   - Example: `xorriso -as mkisofs -o seed.iso -V cidata -J -r seed/`, then `python3 anyvm.py --os alpine --seed seed.iso`
