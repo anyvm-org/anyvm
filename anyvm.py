@@ -11890,15 +11890,28 @@ def _main(status_holder):
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if=sd".format(qcow_name)
         ])
-    elif config['arch'] in ("powerpc", "alpha"):
+    elif config['arch'] == "powerpc":
         # The plain primary-master IDE disk netbsd-builder builds and boots
-        # these images on (mac99's MacIO IDE; clipper's CMD646, the same
-        # controller sparc64 avoids discard on, below). The macppc boot
-        # partition OpenBIOS reads is on this disk, as hd:3. A --seed goes
-        # on primary slave, as on sparc64 (clipper's secondary channel is
-        # disabled).
+        # these images on (mac99's MacIO IDE). The macppc boot partition
+        # OpenBIOS reads is on this disk, as hd:3. A --seed goes on primary
+        # slave, as on sparc64.
         args_qemu.extend([
             "-drive", "file={},format=qcow2,if=ide,index=0".format(qcow_name)
+        ])
+        if seed_file_opts:
+            args_qemu.extend(["-drive", seed_ide_drive])
+    elif config['arch'] == "alpha":
+        # mptsas1068 + scsi-hd -> sd0, as netbsd-builder installs it, and not
+        # the clipper's own CMD646 IDE: NetBSD's cmdide(4) can leave a queued
+        # transfer unstarted after a FLUSH CACHE, and all I/O on wd0 then
+        # stops for good. The stock kernels have no virtio, NVMe or AHCI
+        # driver. Kept plain like the build's -drive. A --seed stays on the
+        # CMD646 primary slave (the secondary channel is disabled): ATAPI
+        # commands are not affected.
+        args_qemu.extend([
+            "-device", "mptsas1068,id=scsi0",
+            "-drive", "file={},format=qcow2,if=none,id=disk0".format(qcow_name),
+            "-device", "scsi-hd,drive=disk0,bus=scsi0.0"
         ])
         if seed_file_opts:
             args_qemu.extend(["-drive", seed_ide_drive])
