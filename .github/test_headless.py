@@ -900,8 +900,9 @@ class MainHeadlessTests(unittest.TestCase):
     # The profiles netbsd-builder writes for its 11.1 macppc and alpha images.
     PPC_PROFILE = {"machine_type": "mac99", "cpu_cap": 1, "mem_cap_mb": 256,
                    "bios_asset": "openbios-ppc", "prom_env": ["boot-device=hd:3,\\NETBSD."]}
-    ALPHA_PROFILE = {"machine_type": "clipper", "cpu_cap": 1,
-                     "kernel_asset": "netbsd-11.1-alpha-kernel", "kernel_append": "root=/dev/wd0a"}
+    ALPHA_PROFILE = {"machine_type": "clipper", "cpu_cap": 1, "disk_if": "scsi",
+                     "net_card": "e1000", "kernel_asset": "netbsd-11.1-alpha-kernel",
+                     "kernel_append": "root=/dev/sd0a"}
     PPC_BIOS_URL = "https://github.com/anyvm-org/netbsd-builder/releases/download/v2.9.0/openbios-ppc"
 
     def netbsd_image(self, arch, **changes):
@@ -929,8 +930,20 @@ class MainHeadlessTests(unittest.TestCase):
                 self.assertEqual(self.options(argv, "-smp"), ["1"])
                 self.assertEqual(self.options(argv, "-m"), [mem])
                 self.assertEqual(self.options(argv, "-cpu"), [cpu])
-                self.assertEqual(self.options(argv, "-drive")[0], "file={},format=qcow2,if=ide,index=0"
-                                 .format(directory / "netbsd-11.1-{}.qcow2".format(arch)))
+                qcow = directory / "netbsd-11.1-{}.qcow2".format(arch)
+                if arch == "powerpc":
+                    root_drive = "file={},format=qcow2,if=ide,index=0".format(qcow)
+                    self.assertEqual(self.options(argv, "-drive")[0], root_drive)
+                else:
+                    root_drive = "file={},format=qcow2,if=none,id=disk0".format(qcow)
+                    # sd0 on an mptsas1068, added before the NIC as build.py
+                    # adds it, so the image runs on its install PCI slots.
+                    disk = ["-device", "mptsas1068,id=scsi0", "-drive", root_drive,
+                            "-device", "scsi-hd,drive=disk0,bus=scsi0.0"]
+                    start = argv.index("mptsas1068,id=scsi0") - 1
+                    self.assertEqual(argv[start:start + len(disk)], disk)
+                    self.assertLess(start, argv.index("e1000,netdev=net0"))
+                    self.assertFalse([arg for arg in argv if "if=ide,index=0" in arg])
                 self.assert_seed(argv, "if=ide,index=1,media=cdrom,readonly=on", None)
                 self.assertFalse([arg for arg in argv if "rng" in arg or "usb" in arg or "audio" in arg])
                 if arch == "powerpc":
@@ -939,11 +952,12 @@ class MainHeadlessTests(unittest.TestCase):
                     self.assertEqual(self.options(argv, "-kernel"), [])
                 else:
                     self.assertEqual(self.options(argv, "-kernel"), [str(directory / asset)])
-                    self.assertEqual(self.options(argv, "-append"), ["root=/dev/wd0a"])
+                    self.assertEqual(self.options(argv, "-append"), ["root=/dev/sd0a"])
                     self.assertEqual(self.options(argv, "-bios"), [])
                 argv = self.dry_run("--builder", "2.9.0", "--release", "11.1", "--arch", arch,
                                     "--vnc", "off", os_name="netbsd", local=False)
                 self.assertEqual(self.options(argv, "-cpu"), [])
+                self.assertEqual(self.options(argv, "-drive"), [root_drive])
 
     def test_netbsd_powerpc_dry_run_takes_the_asset_from_the_cache(self):
         self.netbsd_image("powerpc")
@@ -979,7 +993,7 @@ class MainHeadlessTests(unittest.TestCase):
                       bad_name.format("../netbsd-kernel", kernel, "alpha")))
         for prom_env in ("boot-device=hd:3", {}, ["=bad"], ["boot-device"], [3]):
             cases.append(("powerpc", {"prom_env": prom_env}, bad_prom))
-        for append in (["root=/dev/wd0a"], "   ", None):
+        for append in (["root=/dev/sd0a"], "   ", None):
             cases.append(("alpha", {"kernel_append": append}, bad_append))
         cases.append(("alpha", {"kernel_asset": None},
                       "netbsd-11.1-alpha needs its kernel asset (profile kernel_asset): QEMU "
@@ -1070,7 +1084,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.assertEqual((code, stderr), (1, "Error: Failed to start QEMU: stopped at launch\n"))
         self.assertEqual(kernel.read_bytes(), b"KERNEL")
         self.assertEqual(self.options(argv, "-kernel"), [str(kernel)])
-        self.assertEqual(self.options(argv, "-append"), ["root=/dev/wd0a"])
+        self.assertEqual(self.options(argv, "-append"), ["root=/dev/sd0a"])
         self.assertEqual(self.leftovers(directory), [])
 
     def test_netbsd_profile_asset_through_the_cache(self):

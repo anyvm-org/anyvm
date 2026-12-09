@@ -160,7 +160,7 @@ DEFAULT_BUILDER_VERSIONS = {
     "hardenedbsd": "2.0.1",
     "hyprbsd": "2.0.3",
     "openbsd": "2.1.1",
-    "netbsd": "2.3.1",
+    "netbsd": "2.3.2",
     "dragonflybsd": "2.0.8",
     "solaris": "2.0.8",
     "omnios": "2.1.4",
