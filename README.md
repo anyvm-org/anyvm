@@ -8,6 +8,15 @@ Chinese.
 
 anyvm is a single-file tool for bootstrapping BSD, Illumos, Linux, Haiku, GNU Hurd, Plan 9, ReactOS, LiberNT, RISC OS and Redox OS guests with QEMU on Linux, macOS, and Windows. It downloads cloud images, sets up firmware, and starts the VM with sane defaults so you can focus on the guest.
 
+<p align="center">
+  <a href="https://anyvm.org/#video">
+    <img src="https://anyvm.org/assets/anyvm-tour.webp" width="560" alt="Watch the AnyVM tour on Linux, macOS and Windows">
+  </a><br>
+  <a href="https://anyvm.org/#video"><strong>Watch the AnyVM tour (1:28)</strong></a> |
+  <a href="https://anyvm.org/assets/anyvm-tour.mp4">720p MP4</a> |
+  <a href="https://anyvm.org/assets/anyvm-tour-1080p.mp4">1080p MP4</a>
+</p>
+
 ## 1. Quick launch
 
 - Github CodeSpace:
