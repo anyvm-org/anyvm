@@ -114,18 +114,18 @@ class GuestScriptTest(unittest.TestCase):
     """The script itself, with its paths under a temporary directory and
     stubs for the commands that would change this machine."""
     PATHS = ("/system/bin/getprop", "/usr/local/etc/rc.bootup",
-             "/boot/system/settings/network", "/etc/resolv.conf")
+             "/boot/system/settings/network", "/etc/resolv.conf",
+             "/run/systemd/resolved.conf.d")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
         self.put("/etc/resolv.conf", "search lan\nnameserver 10.0.2.3\noptions edns0\n")
-        for name in ("iptables", "resolvectl", "rcctl", "sleep", "svcs"):
+        for name in ("iptables", "rcctl", "sleep", "svcs"):
             self.stub(name)
         self.stub("systemctl", "exit 3")
         self.stub("uname", "echo Linux")
-        self.stub("ip", "exit 1")
         self.stub("pgrep", "exit 1")
 
     def put(self, path, text, mode=0o644):
@@ -185,17 +185,30 @@ class GuestScriptTest(unittest.TestCase):
         self.assertNotEqual(self.run_script()[0], 0)
 
     def test_solaris(self):
-        # the DNS client service is online at the third look
+        # svcs has no answer at first, then one service after the other is ready
         self.stub("uname", "echo SunOS")
-        self.stub("svcs", "[ $(grep -c svcs '{}/calls') -le 2 ] && echo offline || "
-                          "echo online".format(self.root))
-        rc, calls = self.run_script()
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls.count("sleep 1"), 2)
-        self.assertEqual(self.get("/etc/resolv.conf"), self.NEW)
+        for location, waits in (("online", 3), ("disabled", 2), ("absent", 2)):
+            with self.subTest(location=location):
+                self.put("/calls", "")
+                self.stub("svcs", """n=$(grep -c 'svcs .*svc:/network/dns/client:default' '{}/calls')
+[ $n -gt 1 ] || exit 1
+case "{} $*" in
+*' svc:/network/dns/client:default') echo online ;;
+*' svc:/milestone/multi-user-server:default') [ $n -gt 2 ] && echo online || echo 'offline*' ;;
+'online '*' svc:/network/location:default') [ $n -gt 3 ] && echo online || echo 'online*' ;;
+'disabled '*' svc:/network/location:default') echo disabled ;;
+*) exit 1 ;;
+esac
+""".format(self.root, location))
+                rc, calls = self.run_script()
+                self.assertEqual(rc, 0)
+                self.assertEqual(calls.count("sleep 1"), waits)
+                self.assertEqual(self.get("/etc/resolv.conf"), self.NEW)
+                self.put("/etc/resolv.conf", "search lan\nnameserver 10.0.2.3\noptions edns0\n")
 
     def test_solaris_wait_is_bounded(self):
         self.stub("uname", "echo SunOS")
+        self.stub("svcs", "echo disabled")
         rc, calls = self.run_script()
         self.assertEqual(rc, 0)
         self.assertEqual(calls.count("sleep 1"), 60)
@@ -220,17 +233,35 @@ class GuestScriptTest(unittest.TestCase):
 
     def test_systemd_resolved(self):
         self.stub("systemctl", "exit 0")
-        self.stub("ip", "echo 'default via 10.0.2.2 dev eth0 proto dhcp metric 100'\n"
-                        "echo 'default via 10.0.3.2 dev eth1'")
+        self.addCleanup(os.umask, os.umask(0o077))
         rc, calls = self.run_script()
         self.assertEqual(rc, 0)
-        self.assertEqual([c for c in calls if c.startswith("resolvectl")],
-                         ["resolvectl dns eth0 1.1.1.1 8.8.8.8",
-                          "resolvectl dns eth1 1.1.1.1 8.8.8.8",
-                          "resolvectl flush-caches"])
+        conf = "/run/systemd/resolved.conf.d/anyvm.conf"
+        self.assertEqual(self.get(conf), "[Resolve]\nDNS=\nDNS=1.1.1.1 8.8.8.8\nDomains=~.\n")
+        # the service does not run as root
+        self.assertEqual(os.stat(self.root + conf).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(self.root + os.path.dirname(conf)).st_mode & 0o777, 0o755)
+        self.assertEqual(calls[-1], "systemctl restart systemd-resolved")
         self.assertIn("10.0.2.3", self.get("/etc/resolv.conf"))
-        self.stub("resolvectl", "exit 1")
+        self.stub("systemctl", '[ "$1" != restart ]')
         self.assertNotEqual(self.run_script()[0], 0)
+
+    def test_systemd_resolved_not_configured(self):
+        conf = "/run/systemd/resolved.conf.d/anyvm.conf"
+        self.stub("systemctl", "exit 0")
+        self.stub("mkdir", "exit 1")
+        self.put(conf, "old")
+        rc, calls = self.run_script()
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("systemctl restart systemd-resolved", calls)
+        self.assertEqual(self.get(conf), "old")
+        # a directory in place of the file
+        os.remove(self.root + "/stub/mkdir")
+        os.remove(self.root + conf)
+        os.mkdir(self.root + conf)
+        rc, calls = self.run_script()
+        self.assertNotEqual(rc, 0)
+        self.assertNotIn("systemctl restart systemd-resolved", calls)
 
     def test_android(self):
         self.put("/system/bin/getprop", "", 0o755)
@@ -240,10 +271,6 @@ class GuestScriptTest(unittest.TestCase):
             "iptables -t nat -I OUTPUT -p {} --dport 53 -j DNAT "
             "--to-destination 1.1.1.1:53".format(p) for p in ("udp", "tcp")])
         self.stub("iptables", "exit 1")
-        self.assertNotEqual(self.run_script()[0], 0)
-
-    def test_no_default_route(self):
-        self.stub("systemctl", "exit 0")
         self.assertNotEqual(self.run_script()[0], 0)
 
     def test_read_only_resolv_conf(self):

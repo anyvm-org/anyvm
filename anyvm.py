@@ -4775,23 +4775,29 @@ if [ -x /system/bin/getprop ]; then
   exit 0
 fi
 if systemctl is-active -q systemd-resolved 2>/dev/null; then
-  # Programs may ask it over D-Bus and never read resolv.conf.
-  links=$(ip -4 route show default | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | sort -u)
-  [ "$links" ] || exit 1
-  for l in $links; do
-    resolvectl dns "$l" "$@" || exit 1
-  done
-  resolvectl flush-caches
-  exit 0
+  # Programs may ask it over D-Bus and never read resolv.conf. The servers of a
+  # link are no use: systemd 249 keeps the ones from DHCP next to them.
+  # The empty DNS= drops the servers from other configuration files.
+  umask 022
+  mkdir -p /run/systemd/resolved.conf.d || exit 1
+  printf '[Resolve]\\nDNS=\\nDNS=%s\\nDomains=~.\\n' "$*" >/run/systemd/resolved.conf.d/anyvm.conf || exit 1
+  systemctl restart systemd-resolved
+  exit
 fi
 # OpenBSD: resolvd puts the DHCP server back on top within seconds.
 if [ "$(uname)" = OpenBSD ]; then
   rcctl stop resolvd >/dev/null || exit 1
 fi
-# illumos, Solaris: sshd is up seconds before the DNS client service.
+# illumos, Solaris: sshd is up seconds before the DNS client service. network/location
+# (NWAM, disabled or missing on some) and the rc3 scripts write the file again until
+# they are done.
 if [ "$(uname)" = SunOS ]; then
+  state() { svcs -H -o state "svc:/$1:default" 2>/dev/null; }
   i=0
-  while [ $i -lt 60 ] && [ "$(svcs -H -o state svc:/network/dns/client:default 2>/dev/null)" != online ]; do
+  while [ $i -lt 60 ]; do
+    case "$(state network/dns/client) $(state milestone/multi-user-server) $(state network/location)" in
+    "online online online" | "online online disabled" | "online online ") break ;;
+    esac
     sleep 1; i=$((i + 1))
   done
 fi
