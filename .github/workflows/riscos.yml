@@ -72,6 +72,11 @@ jobs:
           sudo apt-get update -q
           sudo apt-get --no-install-recommends -y install $pkgs
         }
+    - name: Start the test DNS server
+      run: |
+        sudo nohup python3 .github/fake_dns.py 127.0.0.53 >/tmp/fake_dns.log 2>&1 &
+        sleep 1
+        pgrep -f fake_dns.py || { cat /tmp/fake_dns.log; exit 1; }
     - name: Boot RISC OS and verify telnet exec + tar sync
       shell: bash
       run: |
@@ -106,6 +111,7 @@ jobs:
         python anyvm.py --debug --data-dir ../test_output --os riscos \
           --release "${{ matrix.release }}" --arch "${{ matrix.arch }}" \
           --ssh-port 10024 -d --boot-timeout-sec 2400 \
+          --dns-server 192.168.122.2 \
           --sync tar -v "${mountdir}:/work"
         echo "===============verify telnet exec + tar-synced marker"
         python3 - <<'PY'
@@ -164,6 +170,13 @@ jobs:
         assert "justcheck" in txt, "tar-synced file not visible in guest"
         print("riscos verify OK: telnet exec + tar sync")
         PY
+    - name: Verify --dns-server
+      shell: bash
+      run: |
+        # Only the test DNS server knows this name (.github/fake_dns.py).
+        out=$(python anyvm.py --debug --os riscos --attach --ssh-port 10024 --exec-timeout-sec 120 -- 'Ping -c 1 anyvm-dns.test' || true)
+        echo "$out"
+        echo "$out" | grep -F 203.0.113.53
     - name: Verify --attach exec completion
       shell: bash
       run: |

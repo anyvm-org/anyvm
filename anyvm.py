@@ -2950,6 +2950,9 @@ Options:
                          Use "off" for file logging without a TCP serial listener
                          (conflicts with --console and --vnc console).
   --enable-ipv6          Enable IPv6 in QEMU user networking (slirp). (Default: disabled)
+  --dns-server <ip>      DNS server (IPv4) the guest uses. Repeatable. Set inside
+                         the guest once it is up. Default: the host's DNS;
+                         1.1.1.1 and 8.8.8.8 for the Solaris family.
   -p <mapping>           Custom port mapping. Can be used multiple times.
                          Formats: host:guest, tcp:host:guest, udp:host:guest.
                          Example: -p 8080:80 -p udp:3000:3000
@@ -4760,6 +4763,102 @@ def probe_guest_by_ip_sweep(monitor_port, hostfwd_specs, ssh_probe_cmd,
         if debug and (n - start) % 20 == 0 and n != start:
             debuglog(debug, "IP sweep: probed through {} (no response yet)".format(cand))
     return None
+
+def guest_dns_script(servers):
+    """sh script that makes a guest reached over ssh use these DNS servers."""
+    return '''set -- @SERVERS@
+if [ -x /system/bin/getprop ]; then
+  # Android takes its servers from DHCP only: redirect the queries instead.
+  for p in udp tcp; do
+    iptables -t nat -I OUTPUT -p $p --dport 53 -j DNAT --to-destination "$1:53" || exit 1
+  done
+  exit 0
+fi
+if systemctl is-active -q systemd-resolved 2>/dev/null; then
+  # Programs may ask it over D-Bus and never read resolv.conf.
+  links=$(ip -4 route show default | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p' | sort -u)
+  [ "$links" ] || exit 1
+  for l in $links; do
+    resolvectl dns "$l" "$@" || exit 1
+  done
+  resolvectl flush-caches
+  exit 0
+fi
+# OpenBSD: resolvd puts the DHCP server back on top within seconds.
+if [ "$(uname)" = OpenBSD ]; then
+  rcctl stop resolvd >/dev/null || exit 1
+fi
+# illumos, Solaris: sshd is up seconds before the DNS client service.
+if [ "$(uname)" = SunOS ]; then
+  i=0
+  while [ $i -lt 60 ] && [ "$(svcs -H -o state svc:/network/dns/client:default 2>/dev/null)" != online ]; do
+    sleep 1; i=$((i + 1))
+  done
+fi
+# OPNsense: the boot scripts still run after sshd is up and write the file again.
+if [ -f /usr/local/etc/rc.bootup ]; then
+  i=0
+  while [ $i -lt 60 ] && pgrep -f /usr/local/etc/rc >/dev/null; do sleep 1; i=$((i + 1)); done
+fi
+f=/etc/resolv.conf
+[ -d /boot/system/settings/network ] && f=/boot/system/settings/network/resolv.conf
+keep=$(sed '/^nameserver/d' "$f" 2>/dev/null)
+{
+  for s in "$@"; do echo "nameserver $s"; done
+  echo "$keep"
+} >"$f"
+'''.replace("@SERVERS@", " ".join(servers))
+
+
+def telnet_dns_commands(os_name, servers):
+    """Commands that make a guest reached over telnet use these DNS servers."""
+    if os_name == "plan9":
+        return ["sed 's/dns=.*/{}/' /net/ndb >/tmp/ndb.anyvm".format(
+                    " ".join("dns=" + server for server in servers)),
+                "cat /tmp/ndb.anyvm >/net/ndb",
+                "echo -n refresh >/net/dns"]
+    if os_name in NT_TELNET_OSES:
+        key = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces"
+        return ["(for /f \"tokens=*\" %i in ('reg query {}') do "
+                "@reg add \"%i\" /v DhcpNameServer /d \"{}\" /f)".format(key, ",".join(servers)),
+                "ipconfig /flushdns"]
+    if os_name == "riscos":
+        return ["Set Inet$Resolvers " + " ".join(servers), "ResolverConfig"]
+    # redox reads one address from this file
+    return ["echo {} > /etc/net/dns".format(servers[0])]
+
+
+def set_guest_dns(config, ssh_base_cmd):
+    """Apply --dns-server inside the running guest."""
+    servers = config['dns_servers']
+    if config['os'] in ("blissos", "redox"):
+        servers = servers[:1]
+    if config.get('transport') == "telnet":
+        for cmd in telnet_dns_commands(config['os'], servers):
+            # redox: no listener for a moment after a session has ended
+            for _ in range(10):
+                connected, _, rc = telnet_exec_status(
+                    config['sshport'], config['os'], cmd, timeout_sec=60, debug=config['debug'])
+                if connected:
+                    break
+                time.sleep(1)
+            ok = connected and rc == 0
+            if not ok:
+                break
+    else:
+        p = subprocess.Popen(ssh_base_cmd + ["sh"], stdin=subprocess.PIPE)
+        try:
+            # The script itself may wait 60 s for the guest's boot scripts.
+            p.communicate(input=guest_dns_script(servers).encode(), timeout=180)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        ok = p.returncode == 0
+    if ok:
+        log("Guest DNS servers: " + " ".join(servers))
+    else:
+        log("Warning: could not set the DNS servers in the guest (--dns-server).")
+
 
 def sync_vm_time(config, ssh_base_cmd):
     """Synchronizes VM time using NTP-like commands inside the guest."""
@@ -9241,6 +9340,8 @@ def _main(status_holder):
         # each -v host path. rsync/scp callers pass their own excludes on the
         # command line; this is how the tar and 9P paths get them too.
         'sync_excludes': [],
+        # --dns-server, in the order given
+        'dns_servers': [],
         # Ceiling for one telnet-guest command (marker wait). Generous on
         # purpose: CI job timeouts are the real bound.
         'exec_timeout_sec': 7200,
@@ -9536,6 +9637,14 @@ def _main(status_holder):
                 fatal("--p9-port must be 1-65535, got: {}".format(val))
             config['p9_port'] = val
             i += 1
+        elif arg == "--dns-server":
+            val = args[i+1].strip() if i + 1 < len(args) else ""
+            try:
+                socket.inet_pton(socket.AF_INET, val)
+            except OSError:
+                fatal("--dns-server needs an IPv4 address, got: {}".format(val or "nothing"))
+            config['dns_servers'].append(val)
+            i += 1
         elif arg == "--sync-exclude":
             val = args[i+1].strip()
             if val:
@@ -9556,6 +9665,10 @@ def _main(status_holder):
         i += 1
 
     serial_off = config['serialport'].lower() == "off"
+    if config['dns_servers']:
+        for flag, enabled in (("--attach", config['attach']), ("--console", config['console'])):
+            if enabled:
+                fatal("--dns-server conflicts with {}.".format(flag))
     if config['dry_run'] and config['attach']:
         fatal("--dry-run conflicts with --attach.")
     if config['status_file'] is not None and config['attach']:
@@ -9572,6 +9685,7 @@ def _main(status_holder):
                 ("-v", config['vpaths']),
                 ("-- <cmd>", ssh_passthrough),
                 ("--sync-time", config['synctime']),
+                ("--dns-server", config['dns_servers']),
                 ("--accept-vm-ssh", config['accept_vm_ssh']),
                 ("--ssh-name", ssh_name_specified),
                 ("--host-ssh-port", host_ssh_port_specified),
@@ -14387,7 +14501,9 @@ def _main(status_holder):
             #      which drops empty AAAA (NODATA) replies for IPv4-only hosts and
             #      hangs getaddrinfo ~15s. So point resolv.conf at public DNS.
             # resolv.conf is re-asserted every iteration in case nwam rewrites it.
-            if config['os'] in ('omnios', 'openindiana', 'solaris', 'tribblix'):
+            if config['dns_servers']:
+                set_guest_dns(config, ssh_base_cmd)
+            elif config['os'] in ('omnios', 'openindiana', 'solaris', 'tribblix'):
                 debuglog(config['debug'], "[trace] waiting for dns/client and setting resolv.conf on {} ...".format(config['os']))
                 dns_setup = (
                     'i=0; '

@@ -56,6 +56,11 @@ jobs:
           sudo apt-get update -q
           sudo apt-get --no-install-recommends -y install $pkgs
         }
+    - name: Start the test DNS server
+      run: |
+        sudo nohup python3 .github/fake_dns.py 127.0.0.53 >/tmp/fake_dns.log 2>&1 &
+        sleep 1
+        pgrep -f fake_dns.py || { cat /tmp/fake_dns.log; exit 1; }
     - name: Boot 9front and verify telnet exec + 9P sync
       shell: bash
       run: |
@@ -86,6 +91,7 @@ jobs:
         # port is chosen at random and is unknowable from outside this run.
         python anyvm.py --debug --data-dir ../test_output --os plan9 \
           --release "${{ matrix.release }}" --ssh-port 10023 --p9-port 20564 -d \
+          --dns-server 192.168.122.2 \
           --sync 9p -v "${mountdir}:/usr/glenda/work"
         echo "===============verify telnet exec + 9P-synced marker"
         python3 - <<'PY'
@@ -134,6 +140,13 @@ jobs:
         assert "justcheck.txt" in txt, "9P-synced file not visible in guest"
         print("plan9 verify OK: telnet exec + 9P sync")
         PY
+    - name: Verify --dns-server
+      shell: bash
+      run: |
+        # Only the test DNS server knows this name (.github/fake_dns.py).
+        out=$(python anyvm.py --debug --os plan9 --attach --ssh-port 10023 --exec-timeout-sec 120 -- 'echo anyvm-dns.test ip | ndb/dnsquery' || true)
+        echo "$out"
+        echo "$out" | grep -F 203.0.113.53
     - name: Verify --attach exec status
       shell: bash
       run: |

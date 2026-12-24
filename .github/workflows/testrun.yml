@@ -187,6 +187,13 @@ jobs:
         done
         exit 1
 
+    - name: Start the test DNS server
+      if: runner.os == 'Linux'
+      run: |
+        sudo nohup python3 .github/fake_dns.py 127.0.0.53 >/tmp/fake_dns.log 2>&1 &
+        sleep 1
+        pgrep -f fake_dns.py || { cat /tmp/fake_dns.log; exit 1; }
+
     - name: Test 
       id: test
       shell: bash
@@ -197,7 +204,11 @@ jobs:
         echo "anyvm" > ${mountdir}/justcheck.txt
         echo "anyvm" > ${mountdir}/.dotfile
         mkdir -p ../test_output
-        python anyvm.py --debug --data-dir ../test_output --os "${{ inputs.os }}" --release "${{ inputs.release }}" --arch "${{ inputs.arch }}" -d -v "${mountdir}:${{ inputs.vmpath || '/mnt/host' }}" --ssh-port 10022 --ssh-name "testname" -p 20022:22 --nc "${{ inputs.nc }}" --sync "${{ inputs.sync }}" --sync-time  --remote-vnc no
+        dns=
+        if [ "$RUNNER_OS" = Linux ]; then
+          dns="--dns-server 192.168.122.2"
+        fi
+        python anyvm.py $dns --debug --data-dir ../test_output --os "${{ inputs.os }}" --release "${{ inputs.release }}" --arch "${{ inputs.arch }}" -d -v "${mountdir}:${{ inputs.vmpath || '/mnt/host' }}" --ssh-port 10022 --ssh-name "testname" -p 20022:22 --nc "${{ inputs.nc }}" --sync "${{ inputs.sync }}" --sync-time  --remote-vnc no
         # We use the ssh port as an alias to the vm, so we can use 'ssh $port' to login
         echo "===============test 1"
         ${{ inputs.sleep }}
@@ -213,6 +224,17 @@ jobs:
         echo "===============test 4"
         ${{ inputs.sleep }}
         ssh -v -p 20022 -o StrictHostKeyChecking=accept-new ${{ inputs.user || 'root' }}@localhost "ls ${{ inputs.vmpath || '/mnt/host' }}; exit" | grep justcheck.txt;
+
+    # Only the test DNS server knows this name (.github/fake_dns.py). The
+    # pause lets a guest that rewrites its DNS settings late do so.
+    - name: DNS server
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sleep 10
+        out=$(timeout 120 ssh 10022 "getent hosts anyvm-dns.test || ping -c 1 anyvm-dns.test" 2>&1 || true)
+        echo "$out"
+        echo "$out" | grep -F 203.0.113.53
 
     # A non-root guest account must be able to write the share too: CI
     # builds often run as an unprivileged user (`useradd test; su test -c

@@ -520,6 +520,11 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
   - Default: IPv6 is disabled (anyvm adds `ipv6=off` to `-netdev user,...`).
   - Example: `python3 anyvm.py --os freebsd --enable-ipv6`
 
+- `--dns-server <ip>`: DNS server (IPv4) the guest uses. Repeatable.
+  - Example: `python3 anyvm.py --os freebsd --dns-server 1.1.1.1 --dns-server 8.8.8.8`
+  - anyvm sets the servers inside the guest once it is up. BlissOS and Redox use only the first one.
+  - Conflicts with `--console` and `--attach`.
+  - Default: the host's DNS, through QEMU; `1.1.1.1` and `8.8.8.8` for the Solaris family.
 
 ### Shared folders (-v) and sync mode (--sync)
 
@@ -653,7 +658,7 @@ python3 anyvm.py --os alpine --qcow2 /data/alpine.qcow2 --qcow2-sha256 <hex> \
   - The check reads the file by its path and QEMU opens that path again later, so keep the image where nothing can replace it in between.
 
 - `--ssh-port off`: No control channel. anyvm adds no SSH forward, downloads no host or private key, writes nothing under `~/.ssh`, does not wait for the guest to boot, and syncs no folders. It returns once QEMU has started, or stays to supervise it with `--supervise`.
-  - Conflicts with `-v`, `-- <cmd>`, `--sync` (other than `no`), `--sync-time` (other than `off`), `--accept-vm-ssh`, `--ssh-name`, `--host-ssh-port` and `--attach`.
+  - Conflicts with `-v`, `-- <cmd>`, `--sync` (other than `no`), `--sync-time` (other than `off`), `--dns-server`, `--accept-vm-ssh`, `--ssh-name`, `--host-ssh-port` and `--attach`.
 
 - `--serial off`: No TCP serial listener. The serial console is written to `<vm>.serial.log` in the VM's data directory instead. Conflicts with `--vnc console` and `--console`.
 

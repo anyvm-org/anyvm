@@ -75,6 +75,12 @@ jobs:
         grep -m1 vendor_id /proc/cpuinfo || true
         grep -m1 'model name' /proc/cpuinfo || true
         echo "VMBus devices: $(ls /sys/bus/vmbus/devices 2>/dev/null | wc -l)"
+    - name: Start the test DNS server
+      if: env.LEG_SELECTED == 'true'
+      run: |
+        sudo nohup python3 .github/fake_dns.py 127.0.0.53 >/tmp/fake_dns.log 2>&1 &
+        sleep 1
+        pgrep -f fake_dns.py || { cat /tmp/fake_dns.log; exit 1; }
     - name: Boot LiberNT and verify telnet exec + tar sync
       if: env.LEG_SELECTED == 'true'
       shell: bash
@@ -96,6 +102,7 @@ jobs:
         if ! python anyvm.py --debug --data-dir ../test_output --os libernt \
           --release "${{ matrix.release }}" --arch "${{ matrix.arch }}" \
           --ssh-port 10023 -d --boot-timeout-sec 1500 \
+          --dns-server 192.168.122.2 \
           --sync tar -v "${mountdir}:C:\work" > ../test_output/boot.log 2>&1; then
           cat ../test_output/boot.log
           echo "FAIL: anyvm boot"
@@ -162,6 +169,14 @@ jobs:
         assert "justcheck.txt" in txt, "tar-synced file not visible in guest"
         print("libernt verify OK: telnet exec + tar sync")
         PY
+    - name: Verify --dns-server
+      if: env.LEG_SELECTED == 'true'
+      shell: bash
+      run: |
+        # Only the test DNS server knows this name (.github/fake_dns.py).
+        out=$(python anyvm.py --debug --os libernt --attach --ssh-port 10023 --exec-timeout-sec 120 -- 'ping -n 1 anyvm-dns.test' || true)
+        echo "$out"
+        echo "$out" | grep -F 203.0.113.53
     - name: Verify --attach exec status + pull
       if: env.LEG_SELECTED == 'true'
       shell: bash

@@ -71,6 +71,11 @@ jobs:
         # ReactOS did not get past early kernel init in 600 s (run
         # 31238792386). Same one-liner testrun.yml already uses.
         sudo chmod 666 /dev/kvm || true
+    - name: Start the test DNS server
+      run: |
+        sudo nohup python3 .github/fake_dns.py 127.0.0.53 >/tmp/fake_dns.log 2>&1 &
+        sleep 1
+        pgrep -f fake_dns.py || { cat /tmp/fake_dns.log; exit 1; }
     - name: Boot ReactOS and verify telnet exec + tar sync
       shell: bash
       run: |
@@ -105,6 +110,7 @@ jobs:
         python anyvm.py --debug --data-dir ../test_output --os reactos \
           --release "${{ matrix.release }}" --arch "${{ matrix.arch }}" \
           --ssh-port 10023 -d --boot-timeout-sec 1500 \
+          --dns-server 192.168.122.2 \
           --sync tar -v "${mountdir}:C:\work"
         echo "===============verify telnet exec + tar-synced marker"
         python3 - <<'PY'
@@ -155,6 +161,13 @@ jobs:
         assert "justcheck.txt" in txt, "tar-synced file not visible in guest"
         print("reactos verify OK: telnet exec + tar sync")
         PY
+    - name: Verify --dns-server
+      shell: bash
+      run: |
+        # Only the test DNS server knows this name (.github/fake_dns.py).
+        out=$(python anyvm.py --debug --os reactos --attach --ssh-port 10023 --exec-timeout-sec 120 -- 'ping -n 1 anyvm-dns.test' || true)
+        echo "$out"
+        echo "$out" | grep -F 203.0.113.53
     - name: Verify --attach exec status + pull
       shell: bash
       run: |
