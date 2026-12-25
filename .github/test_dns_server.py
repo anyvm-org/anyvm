@@ -1,10 +1,12 @@
-"""--dns-server: option parsing and what is sent to each kind of guest."""
+"""--dns-server: option parsing, the DHCP replies and the guests set from inside."""
 import importlib.util
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -53,6 +55,11 @@ class OptionTest(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertIn("--dns-server conflicts with --console", out)
 
+    def test_conflicts_with_mon_off(self):
+        rc, out = cli("--dns-server", "1.1.1.1", "--mon", "off")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--dns-server conflicts with --mon off", out)
+
     def test_repeated_option_keeps_the_order(self):
         class Parsed(Exception):
             pass
@@ -69,6 +76,164 @@ class OptionTest(unittest.TestCase):
         self.assertIn("--dns-server <ip>", cli("--help")[1])
 
 
+def dhcp_reply(options, ports=(67, 68), ip_options=b"", room=312):
+    """An Ethernet frame like the ones of libslirp: options, then padding."""
+    udp = (ports[0].to_bytes(2, "big") + ports[1].to_bytes(2, "big") + b"\x01\x48\xab\xcd")
+    ip = bytes([0x40 | (5 + len(ip_options) // 4)]) + b"\0" * 8 + b"\x11" + b"\0" * 10 + ip_options
+    return (b"\xff" * 12 + b"\x08\x00" + ip + udp + b"\x02" + b"\0" * 235
+            + b"\x63\x82\x53\x63" + options.ljust(room - 4, b"\0"))
+
+
+ACK = b"\x35\x01\x05\x36\x04\xc0\xa8\x7a\x01"
+NAK = b"\x35\x01\x06\x36\x04\xc0\xa8\x7a\x01"
+GATEWAY = b"\x03\x04\xc0\xa8\x7a\x01"
+OLD_DNS = b"\x06\x04\xc0\xa8\x7a\x03"
+NEW_DNS = b"\x06\x08\x01\x01\x01\x01\x08\x08\x08\x08"
+DAY = b"\x33\x04\x00\x01\x51\x80"
+YEAR = b"\x33\x04\x01\xe1\x33\x80"
+
+
+class DhcpReplyTest(unittest.TestCase):
+    def check(self, before, after, **kwargs):
+        new = anyvm.dhcp_reply_with_dns(dhcp_reply(before, **kwargs), TWO)
+        expected = bytearray(dhcp_reply(after, **kwargs))
+        udp = 34 + len(kwargs.get("ip_options", b""))
+        expected[udp + 6:udp + 8] = b"\0\0"
+        self.assertEqual(new, bytes(expected))
+
+    def test_server_and_lease_are_replaced(self):
+        self.check(ACK + OLD_DNS + DAY + GATEWAY + b"\xff",
+                   ACK + GATEWAY + YEAR + NEW_DNS + b"\xff")
+
+    def test_padding_and_ip_options(self):
+        self.check(ACK + b"\0\0" + OLD_DNS + b"\0" + DAY + GATEWAY + b"\xff",
+                   ACK + GATEWAY + YEAR + NEW_DNS + b"\xff", ip_options=b"\x01" * 4)
+
+    def test_other_frames_stay(self):
+        reply = dhcp_reply(ACK + OLD_DNS + b"\xff")
+        for frame in (
+                b"", reply[:33], reply[:60], reply[:280],
+                reply[:12] + b"\x08\x06" + reply[14:],  # ARP
+                reply[:23] + b"\x06" + reply[24:],  # TCP
+                dhcp_reply(ACK + OLD_DNS + b"\xff", ports=(68, 67)),
+                dhcp_reply(ACK + OLD_DNS + b"\xff", ports=(53, 68)),
+                reply[:278] + b"\0" * 4 + reply[282:],  # no magic cookie
+                dhcp_reply(NAK + b"\xff")):  # names no server
+            self.assertEqual(anyvm.dhcp_reply_with_dns(frame, TWO), frame)
+
+    def test_no_room(self):
+        frame = dhcp_reply(ACK + OLD_DNS + b"\xff", room=4 + 23)
+        self.assertEqual(anyvm.dhcp_reply_with_dns(frame, TWO), frame)
+
+    def test_cut_off_option(self):
+        for end in (b"\x0c", b"\x0c\xffabc"):
+            options = ACK + OLD_DNS + end
+            for room in (len(options), 312):
+                frame = dhcp_reply(options, room=4 + room)
+                self.assertEqual(len(anyvm.dhcp_reply_with_dns(frame, TWO)), len(frame))
+
+
+class FilterTest(unittest.TestCase):
+    """The filter, with this test in the place of QEMU."""
+
+    def connect(self, dns_filter):
+        socks = []
+        for listener in dns_filter.listeners:
+            sock = socket.create_connection(listener.getsockname(), timeout=20)
+            self.addCleanup(sock.close)
+            socks.append(sock)
+        return socks
+
+    def new_filter(self):
+        return anyvm._DnsFilter(TWO)
+
+    @staticmethod
+    def packed(frame):
+        return len(frame).to_bytes(4, "big") + frame
+
+    @staticmethod
+    def read(sock, size):
+        data = b""
+        while len(data) < size:
+            part = sock.recv(size - len(data))
+            if not part:
+                break
+            data += part
+        return data
+
+    def test_frames_pass_and_the_reply_is_changed(self):
+        dns_filter = self.new_filter()
+        for _ in range(2):  # QEMU is started a second time when the boot fails
+            dns_filter.changed = False
+            out, back = self.connect(dns_filter)
+            other = self.packed(b"x" * 1500)
+            out.sendall(other)
+            self.assertEqual(self.read(back, len(other)), other)
+            self.assertFalse(dns_filter.changed)
+            reply = dhcp_reply(ACK + OLD_DNS + b"\xff")
+            expected = self.packed(anyvm.dhcp_reply_with_dns(reply, TWO)) + other
+            self.assertIn(NEW_DNS, expected)
+            data = self.packed(reply) + other
+            for piece in (data[:2], data[2:300], data[300:]):
+                out.sendall(piece)
+                time.sleep(0.05)
+            self.assertEqual(self.read(back, len(expected)), expected)
+            self.assertTrue(dns_filter.changed)
+            out.close()
+            back.close()
+
+    def test_does_not_wait_for_the_reader(self):
+        # QEMU does not read while it writes: nothing may be stuck then.
+        out, back = self.connect(self.new_filter())
+        frame = self.packed(b"y" * 60000)
+        for _ in range(400):
+            out.sendall(frame)
+        self.assertEqual(len(self.read(back, 400 * len(frame))), 400 * len(frame))
+
+    def test_qemu_args(self):
+        dns_filter = self.new_filter()
+        args = dns_filter.qemu_args()
+        self.assertEqual(args[::2], ["-chardev", "-chardev", "-object"])
+        for arg, listener in zip(args[1::2], dns_filter.listeners):
+            self.assertTrue(arg.endswith(",host=127.0.0.1,port={}".format(listener.getsockname()[1])))
+        self.assertIn(",id={},".format(dns_filter.name), args[-1])
+        self.assertNotEqual(self.new_filter().name, dns_filter.name)
+
+    def run_stop(self, replies):
+        dns_filter = self.new_filter()
+        with mock.patch.object(anyvm, "_qmon_send", side_effect=replies) as send:
+            dns_filter.stop("4444")
+            dns_filter.stop("4444")
+        self.assertEqual(send.call_args[0],
+                         ("4444", "qom-set /objects/{} status off".format(dns_filter.name)))
+        return dns_filter.active, send.call_count
+
+    def test_stop(self):
+        done = "QEMU monitor\n(qemu) qom-set /objects/anyvmdns status off\n(qemu) "
+        self.assertEqual(self.run_stop([done]), (False, 1))
+        # the monitor serves one client at a time
+        self.assertEqual(self.run_stop(["", "QEMU monitor\n(qemu) ", done]), (False, 3))
+        self.assertEqual(self.run_stop(["QEMU monitor\n(qemu) "] * 10), (True, 10))
+        # another VM has this monitor port
+        failed = done.replace("off\n", "off\nError: no such object\n")
+        self.assertEqual(self.run_stop([failed] * 2), (True, 2))
+        self.assertEqual(self.run_stop([None, None]), (True, 2))  # QEMU has ended
+
+
+class WhichWayTest(unittest.TestCase):
+    def test_static(self):
+        for os_name, builder, static in (
+                ("freebsd", "2.3.2", False), ("openindiana", "2.2.0", False),
+                ("opnsense", "9.9.9", True), ("redox", "9.9.9", True),
+                ("libernt", "9.9.9", True), ("reactos", "2.0.3", False),
+                ("netbsd", "2.3.2", True), ("netbsd", "v2.3.2", True), ("netbsd", "", True),
+                ("netbsd", "2.3.3", False), ("netbsd", "2.4.0", False),
+                ("omnios", "2.1.4", True), ("omnios", "2.1.5", False),
+                ("tribblix", "2.0.8", True), ("tribblix", "2.1.0", False)):
+            with self.subTest(os_name=os_name, builder=builder):
+                self.assertEqual(anyvm.dns_is_static({"os": os_name, "builder": builder}), static)
+
+
 class SshGuestTest(unittest.TestCase):
     def test_servers_in_order(self):
         self.assertIn("set -- 1.1.1.1 8.8.8.8\n", anyvm.guest_dns_script(TWO))
@@ -82,15 +247,15 @@ class SshGuestTest(unittest.TestCase):
         p = subprocess.run(["sh", "-n"], input=anyvm.guest_dns_script(TWO).encode())
         self.assertEqual(p.returncode, 0)
 
-    def run_set(self, rc, os_name="freebsd", used=TWO, error=None):
+    def run_set(self, rc, error=None):
         proc = mock.Mock(returncode=rc)
         proc.communicate.side_effect = error
         with mock.patch.object(anyvm.subprocess, "Popen", return_value=proc) as popen, \
                 mock.patch.object(anyvm, "log") as log:
-            anyvm.set_guest_dns({"os": os_name, "dns_servers": TWO}, ["ssh", "vm"])
+            anyvm.set_guest_dns({"os": "netbsd", "dns_servers": TWO}, ["ssh", "vm"])
         self.assertEqual(popen.call_args[0][0], ["ssh", "vm", "sh"])
         proc.communicate.assert_called_once_with(
-            input=anyvm.guest_dns_script(used).encode(), timeout=180)
+            input=anyvm.guest_dns_script(TWO).encode(), timeout=180)
         self.assertEqual(proc.kill.called, error is not None)
         self.assertEqual(proc.wait.called, error is not None)
         return log.call_args[0][0]
@@ -101,9 +266,6 @@ class SshGuestTest(unittest.TestCase):
     def test_failure_is_a_warning(self):
         self.assertTrue(self.run_set(1).startswith("Warning: "))
 
-    def test_blissos_uses_the_first_server(self):
-        self.assertEqual(self.run_set(0, "blissos", TWO[:1]), "Guest DNS servers: 1.1.1.1")
-
     def test_silent_guest_is_a_warning(self):
         error = subprocess.TimeoutExpired("ssh", 180)
         self.assertTrue(self.run_set(-9, error=error).startswith("Warning: "))
@@ -113,19 +275,16 @@ class SshGuestTest(unittest.TestCase):
 class GuestScriptTest(unittest.TestCase):
     """The script itself, with its paths under a temporary directory and
     stubs for the commands that would change this machine."""
-    PATHS = ("/system/bin/getprop", "/usr/local/etc/rc.bootup",
-             "/boot/system/settings/network", "/etc/resolv.conf",
-             "/run/systemd/resolved.conf.d")
+    PATHS = ("/usr/local/etc/rc.bootup", "/etc/resolv.conf")
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
         self.put("/etc/resolv.conf", "search lan\nnameserver 10.0.2.3\noptions edns0\n")
-        for name in ("iptables", "rcctl", "sleep", "svcs"):
+        for name in ("sleep", "svcs"):
             self.stub(name)
-        self.stub("systemctl", "exit 3")
-        self.stub("uname", "echo Linux")
+        self.stub("uname", "echo NetBSD")
         self.stub("pgrep", "exit 1")
 
     def put(self, path, text, mode=0o644):
@@ -167,22 +326,6 @@ class GuestScriptTest(unittest.TestCase):
         self.assertEqual(self.run_script()[0], 0)
         self.assertEqual(self.get("/etc/resolv.conf").split(),
                          ["nameserver", "1.1.1.1", "nameserver", "8.8.8.8"])
-
-    def test_haiku(self):
-        self.put("/boot/system/settings/network/resolv.conf", "nameserver 10.0.2.3\n")
-        self.assertEqual(self.run_script()[0], 0)
-        self.assertEqual(self.get("/boot/system/settings/network/resolv.conf").split(),
-                         ["nameserver", "1.1.1.1", "nameserver", "8.8.8.8"])
-        self.assertIn("10.0.2.3", self.get("/etc/resolv.conf"))
-
-    def test_openbsd(self):
-        self.stub("uname", "echo OpenBSD")
-        rc, calls = self.run_script()
-        self.assertEqual(rc, 0)
-        self.assertIn("rcctl stop resolvd", calls)
-        self.assertEqual(self.get("/etc/resolv.conf"), self.NEW)
-        self.stub("rcctl", "exit 1")
-        self.assertNotEqual(self.run_script()[0], 0)
 
     def test_solaris(self):
         # svcs has no answer at first, then one service after the other is ready
@@ -231,48 +374,6 @@ esac
         self.assertEqual(calls.count("sleep 1"), 60)
         self.assertEqual(self.get("/etc/resolv.conf"), self.NEW)
 
-    def test_systemd_resolved(self):
-        self.stub("systemctl", "exit 0")
-        self.addCleanup(os.umask, os.umask(0o077))
-        rc, calls = self.run_script()
-        self.assertEqual(rc, 0)
-        conf = "/run/systemd/resolved.conf.d/anyvm.conf"
-        self.assertEqual(self.get(conf), "[Resolve]\nDNS=\nDNS=1.1.1.1 8.8.8.8\nDomains=~.\n")
-        # the service does not run as root
-        self.assertEqual(os.stat(self.root + conf).st_mode & 0o777, 0o644)
-        self.assertEqual(os.stat(self.root + os.path.dirname(conf)).st_mode & 0o777, 0o755)
-        self.assertEqual(calls[-1], "systemctl restart systemd-resolved")
-        self.assertIn("10.0.2.3", self.get("/etc/resolv.conf"))
-        self.stub("systemctl", '[ "$1" != restart ]')
-        self.assertNotEqual(self.run_script()[0], 0)
-
-    def test_systemd_resolved_not_configured(self):
-        conf = "/run/systemd/resolved.conf.d/anyvm.conf"
-        self.stub("systemctl", "exit 0")
-        self.stub("mkdir", "exit 1")
-        self.put(conf, "old")
-        rc, calls = self.run_script()
-        self.assertNotEqual(rc, 0)
-        self.assertNotIn("systemctl restart systemd-resolved", calls)
-        self.assertEqual(self.get(conf), "old")
-        # a directory in place of the file
-        os.remove(self.root + "/stub/mkdir")
-        os.remove(self.root + conf)
-        os.mkdir(self.root + conf)
-        rc, calls = self.run_script()
-        self.assertNotEqual(rc, 0)
-        self.assertNotIn("systemctl restart systemd-resolved", calls)
-
-    def test_android(self):
-        self.put("/system/bin/getprop", "", 0o755)
-        rc, calls = self.run_script()
-        self.assertEqual(rc, 0)
-        self.assertEqual(calls, [
-            "iptables -t nat -I OUTPUT -p {} --dport 53 -j DNAT "
-            "--to-destination 1.1.1.1:53".format(p) for p in ("udp", "tcp")])
-        self.stub("iptables", "exit 1")
-        self.assertNotEqual(self.run_script()[0], 0)
-
     def test_read_only_resolv_conf(self):
         os.remove(self.root + "/etc/resolv.conf")
         os.mkdir(self.root + "/etc/resolv.conf")
@@ -280,35 +381,26 @@ esac
 
 
 class TelnetGuestTest(unittest.TestCase):
-    def test_plan9(self):
-        cmds = anyvm.telnet_dns_commands("plan9", TWO)
-        self.assertIn("dns=1.1.1.1 dns=8.8.8.8", cmds[0])
-        self.assertEqual(cmds[-1], "echo -n refresh >/net/dns")
-
-    def test_nt(self):
-        for name in anyvm.NT_TELNET_OSES:
-            cmds = anyvm.telnet_dns_commands(name, TWO)
-            self.assertIn('/v DhcpNameServer /d "1.1.1.1,8.8.8.8" /f', cmds[0])
-            self.assertEqual(cmds[-1], "ipconfig /flushdns")
-
-    def test_riscos(self):
-        self.assertEqual(anyvm.telnet_dns_commands("riscos", TWO)[0],
-                         "Set Inet$Resolvers 1.1.1.1 8.8.8.8")
-
-    def test_redox(self):
-        self.assertEqual(anyvm.telnet_dns_commands("redox", TWO),
-                         ["echo 1.1.1.1 > /etc/net/dns"])
-
-    def run_set(self, results):
-        config = {"os": "redox", "dns_servers": TWO, "transport": "telnet",
+    def run_set(self, results, os_name="redox"):
+        config = {"os": os_name, "dns_servers": TWO, "transport": "telnet",
                   "sshport": "10022", "debug": False}
         with mock.patch.object(anyvm, "telnet_exec_status", side_effect=results) as ex, \
                 mock.patch.object(anyvm.time, "sleep"), \
                 mock.patch.object(anyvm, "log") as log:
             anyvm.set_guest_dns(config, None)
-        self.assertEqual(ex.call_args_list[0][0],
-                         ("10022", "redox", "echo 1.1.1.1 > /etc/net/dns"))
+        self.commands = [call[0] for call in ex.call_args_list]
         return log.call_args[0][0]
+
+    def test_redox(self):
+        self.run_set([(True, "", 0)])
+        self.assertEqual(self.commands, [("10022", "redox", "echo 1.1.1.1 > /etc/net/dns")])
+
+    def test_libernt(self):
+        self.assertEqual(self.run_set([(True, "", 0)], "libernt"),
+                         "Guest DNS servers: 1.1.1.1 8.8.8.8")
+        self.assertEqual(len(self.commands), 1)
+        self.assertIn('/v DhcpNameServer /d "1.1.1.1,8.8.8.8" /f) && ipconfig /flushdns',
+                      self.commands[0][2])
 
     def test_success_is_logged(self):
         self.assertEqual(self.run_set([(True, "", 0)]), "Guest DNS servers: 1.1.1.1")
@@ -321,16 +413,6 @@ class TelnetGuestTest(unittest.TestCase):
         # redox: no listener for a moment after a session has ended
         self.assertEqual(self.run_set([(False, "", 255), (True, "", 0)]),
                          "Guest DNS servers: 1.1.1.1")
-
-    def test_stops_at_the_first_failed_command(self):
-        # plan9: the next command would copy the file that the first one makes
-        config = {"os": "plan9", "dns_servers": TWO, "transport": "telnet",
-                  "sshport": "10022", "debug": False}
-        with mock.patch.object(anyvm, "telnet_exec_status", return_value=(True, "", 1)) as ex, \
-                mock.patch.object(anyvm, "log") as log:
-            anyvm.set_guest_dns(config, None)
-        self.assertEqual(ex.call_count, 1)
-        self.assertTrue(log.call_args[0][0].startswith("Warning: "))
 
 
 if __name__ == "__main__":

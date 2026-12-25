@@ -2950,8 +2950,8 @@ Options:
                          Use "off" for file logging without a TCP serial listener
                          (conflicts with --console and --vnc console).
   --enable-ipv6          Enable IPv6 in QEMU user networking (slirp). (Default: disabled)
-  --dns-server <ip>      DNS server (IPv4) the guest uses. Repeatable. Set inside
-                         the guest once it is up. Default: the host's DNS;
+  --dns-server <ip>      DNS server (IPv4) the guest uses. Repeatable. Given to the
+                         guest over DHCP while it boots. Default: the host's DNS;
                          1.1.1.1 and 8.8.8.8 for the Solaris family.
   -p <mapping>           Custom port mapping. Can be used multiple times.
                          Formats: host:guest, tcp:host:guest, udp:host:guest.
@@ -4764,34 +4764,139 @@ def probe_guest_by_ip_sweep(monitor_port, hostfwd_specs, ssh_probe_cmd,
             debuglog(debug, "IP sweep: probed through {} (no response yet)".format(cand))
     return None
 
-def guest_dns_script(servers):
-    """sh script that makes a guest reached over ssh use these DNS servers."""
-    return '''set -- @SERVERS@
-if [ -x /system/bin/getprop ]; then
-  # Android takes its servers from DHCP only: redirect the queries instead.
-  for p in udp tcp; do
-    iptables -t nat -I OUTPUT -p $p --dport 53 -j DNAT --to-destination "$1:53" || exit 1
-  done
-  exit 0
-fi
-if systemctl is-active -q systemd-resolved 2>/dev/null; then
-  # Programs may ask it over D-Bus and never read resolv.conf. The servers of a
-  # link are no use: systemd 249 keeps the ones from DHCP next to them.
-  # The empty DNS= drops the servers from other configuration files.
-  umask 022
-  mkdir -p /run/systemd/resolved.conf.d || exit 1
-  printf '[Resolve]\\nDNS=\\nDNS=%s\\nDomains=~.\\n' "$*" >/run/systemd/resolved.conf.d/anyvm.conf || exit 1
-  systemctl restart systemd-resolved
-  exit
-fi
-# OpenBSD: resolvd puts the DHCP server back on top within seconds.
-if [ "$(uname)" = OpenBSD ]; then
-  rcctl stop resolvd >/dev/null || exit 1
-fi
+# Guests that do not take their DNS servers from DHCP: every image, or the images
+# before this builder version.
+STATIC_DNS_GUESTS = {
+    "libernt": None,  # also asks the servers of an old network card in its registry
+    "netbsd": "2.3.3",
+    "omnios": "2.1.5",
+    "opnsense": None,
+    "redox": None,
+    "tribblix": "2.0.9",
+}
+
+
+def dns_is_static(config):
+    if config['os'] not in STATIC_DNS_GUESTS:
+        return False
+    fixed_in = STATIC_DNS_GUESTS[config['os']]
+    return fixed_in is None or cmp_version(config['builder'].lstrip("v"), fixed_in) < 0
+
+
+def dhcp_reply_with_dns(frame, servers):
+    """The Ethernet frame, with these DNS servers in it if it is a DHCP reply that
+    names one. Its length does not change."""
+    if len(frame) < 34 or frame[12:14] != b"\x08\x00" or frame[23] != 17:
+        return frame  # not UDP over IPv4
+    udp = 14 + (frame[14] & 15) * 4
+    options = udp + 8 + 240
+    # From port 67 to port 68, with the DHCP magic cookie before the options.
+    if (frame[udp:udp + 4] != b"\x00\x43\x00\x44"
+            or frame[options - 4:options] != b"\x63\x82\x53\x63"):
+        return frame
+    # Option 0 is padding, 6 the DNS servers, 51 the lease time, 255 the end.
+    kept, codes, pos = b"", [], options
+    while pos + 1 < len(frame) and frame[pos] != 255:
+        end = pos + 1 if frame[pos] == 0 else pos + 2 + frame[pos + 1]
+        codes.append(frame[pos])
+        if frame[pos] not in (0, 6, 51):
+            kept += frame[pos:end]
+        pos = end
+    addresses = b"".join(socket.inet_aton(server) for server in servers)
+    # One year: QEMU gives one day, and a renewal would bring its own server back.
+    new = (kept + b"\x33\x04" + (365 * 86400).to_bytes(4, "big")
+           + bytes([6, len(addresses)]) + addresses + b"\xff")
+    room = len(frame) - options
+    if 6 not in codes or len(new) > room:
+        return frame
+    # UDP checksum 0: none
+    return (frame[:udp + 6] + b"\x00\x00" + frame[udp + 8:options]
+            + new.ljust(room, b"\x00"))
+
+
+class _DnsFilter:
+    """Puts the --dns-server addresses into the DHCP replies of QEMU's user network.
+
+    All frames to the guest pass through this process until stop() is called. If
+    it ends before that, the guest has no network any more."""
+
+    def __init__(self, servers):
+        self.servers = servers
+        self.changed = False
+        self.active = True
+        self.listeners = []
+        for _ in range(2):
+            listener = socket.socket()
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            self.listeners.append(listener)
+        # Unique, so that stop() never turns off the filter of another VM whose
+        # QEMU took the monitor port first.
+        self.name = "anyvmdns{}".format(self.listeners[0].getsockname()[1])
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def qemu_args(self):
+        args = []
+        for name, listener in zip(("anyvmdnsout", "anyvmdnsin"), self.listeners):
+            args += ["-chardev", "socket,id={},host=127.0.0.1,port={}".format(
+                name, listener.getsockname()[1])]
+        # queue=tx: what the network sends to the guest
+        return args + ["-object", "filter-redirector,id={},netdev=net0,queue=tx,"
+                                  "outdev=anyvmdnsout,indev=anyvmdnsin".format(self.name)]
+
+    def _run(self):
+        # One round for each QEMU: the boot may be tried a second time.
+        while True:
+            src = self.listeners[0].accept()[0]
+            dst = self.listeners[1].accept()[0]
+            with src, dst:
+                try:
+                    self._relay(src, dst)
+                except OSError:
+                    pass
+
+    def _relay(self, src, dst):
+        dst.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # Never wait for QEMU to read: it may itself be waiting in a write to src.
+        dst.setblocking(False)
+        pending, out = b"", bytearray()
+        while True:
+            readable, writable, _ = select.select([src], [dst] if out else [], [])
+            if writable:
+                out[:dst.send(out)] = b""
+            if not readable:
+                continue
+            data = src.recv(65536)
+            if not data:
+                return
+            pending += data
+            # Each frame comes with its length in front.
+            while len(pending) >= 4:
+                end = 4 + int.from_bytes(pending[:4], "big")
+                if len(pending) < end:
+                    break
+                frame = dhcp_reply_with_dns(pending[4:end], self.servers)
+                if frame != pending[4:end]:
+                    self.changed = True
+                out += pending[:4] + frame
+                pending = pending[end:]
+
+    def stop(self, monitor):
+        """Take this process out of the guest's network."""
+        for _ in range(5):
+            if not self.active:
+                break
+            reply = _qmon_send(monitor, "qom-set /objects/{} status off".format(self.name),
+                               timeout=1.0)
+            if reply is None or "\nError" in reply:
+                break  # QEMU has ended, or this is another VM's
+            self.active = "status off\n(qemu)" not in reply
+
+
 # illumos, Solaris: sshd is up seconds before the DNS client service. network/location
-# (NWAM, disabled or missing on some) and the rc3 scripts write the file again until
-# they are done.
-if [ "$(uname)" = SunOS ]; then
+# (NWAM, disabled or missing on some) and the rc3 scripts ask for a lease and write
+# resolv.conf again until they are done.
+SUNOS_DNS_WAIT = '''if [ "$(uname)" = SunOS ]; then
   state() { svcs -H -o state "svc:/$1:default" 2>/dev/null; }
   i=0
   while [ $i -lt 60 ]; do
@@ -4801,13 +4906,18 @@ if [ "$(uname)" = SunOS ]; then
     sleep 1; i=$((i + 1))
   done
 fi
+'''
+
+
+def guest_dns_script(servers):
+    """sh script that makes a guest reached over ssh use these DNS servers."""
+    return SUNOS_DNS_WAIT + '''set -- @SERVERS@
 # OPNsense: the boot scripts still run after sshd is up and write the file again.
 if [ -f /usr/local/etc/rc.bootup ]; then
   i=0
   while [ $i -lt 60 ] && pgrep -f /usr/local/etc/rc >/dev/null; do sleep 1; i=$((i + 1)); done
 fi
 f=/etc/resolv.conf
-[ -d /boot/system/settings/network ] && f=/boot/system/settings/network/resolv.conf
 keep=$(sed '/^nameserver/d' "$f" 2>/dev/null)
 {
   for s in "$@"; do echo "nameserver $s"; done
@@ -4816,50 +4926,48 @@ keep=$(sed '/^nameserver/d' "$f" 2>/dev/null)
 '''.replace("@SERVERS@", " ".join(servers))
 
 
-def telnet_dns_commands(os_name, servers):
-    """Commands that make a guest reached over telnet use these DNS servers."""
-    if os_name == "plan9":
-        return ["sed 's/dns=.*/{}/' /net/ndb >/tmp/ndb.anyvm".format(
-                    " ".join("dns=" + server for server in servers)),
-                "cat /tmp/ndb.anyvm >/net/ndb",
-                "echo -n refresh >/net/dns"]
-    if os_name in NT_TELNET_OSES:
+def run_guest_dns_script(ssh_base_cmd, script):
+    p = subprocess.Popen(ssh_base_cmd + ["sh"], stdin=subprocess.PIPE)
+    try:
+        # The script itself may wait 60 s for the guest's boot scripts.
+        p.communicate(input=script.encode(), timeout=180)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    return p.returncode == 0
+
+
+def telnet_dns_command(os_name, servers):
+    """Command that makes a guest reached over telnet use these DNS servers."""
+    if os_name == "libernt":
         key = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters\\Interfaces"
-        return ["(for /f \"tokens=*\" %i in ('reg query {}') do "
-                "@reg add \"%i\" /v DhcpNameServer /d \"{}\" /f)".format(key, ",".join(servers)),
-                "ipconfig /flushdns"]
-    if os_name == "riscos":
-        return ["Set Inet$Resolvers " + " ".join(servers), "ResolverConfig"]
-    # redox reads one address from this file
-    return ["echo {} > /etc/net/dns".format(servers[0])]
+        return ("(for /f \"tokens=*\" %i in ('reg query {}') do "
+                "@reg add \"%i\" /v DhcpNameServer /d \"{}\" /f) && ipconfig /flushdns"
+                .format(key, ",".join(servers)))
+    return "echo {} > /etc/net/dns".format(servers[0])
 
 
 def set_guest_dns(config, ssh_base_cmd):
-    """Apply --dns-server inside the running guest."""
+    """Apply --dns-server inside a running guest that does not use DHCP for it."""
     servers = config['dns_servers']
-    if config['os'] in ("blissos", "redox"):
-        servers = servers[:1]
+    if config['os'] == "redox":
+        servers = servers[:1]  # it reads one address from its file
     if config.get('transport') == "telnet":
-        for cmd in telnet_dns_commands(config['os'], servers):
-            # redox: no listener for a moment after a session has ended
-            for _ in range(10):
-                connected, _, rc = telnet_exec_status(
-                    config['sshport'], config['os'], cmd, timeout_sec=60, debug=config['debug'])
-                if connected:
-                    break
-                time.sleep(1)
-            ok = connected and rc == 0
-            if not ok:
+        # redox: no listener for a moment after a session has ended
+        for _ in range(10):
+            connected, _, rc = telnet_exec_status(
+                config['sshport'], config['os'], telnet_dns_command(config['os'], servers),
+                timeout_sec=60, debug=config['debug'])
+            if connected:
                 break
+            time.sleep(1)
+        ok = connected and rc == 0
     else:
-        p = subprocess.Popen(ssh_base_cmd + ["sh"], stdin=subprocess.PIPE)
-        try:
-            # The script itself may wait 60 s for the guest's boot scripts.
-            p.communicate(input=guest_dns_script(servers).encode(), timeout=180)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-        ok = p.returncode == 0
+        ok = run_guest_dns_script(ssh_base_cmd, guest_dns_script(servers))
+    log_guest_dns(servers, ok)
+
+
+def log_guest_dns(servers, ok):
     if ok:
         log("Guest DNS servers: " + " ".join(servers))
     else:
@@ -9672,7 +9780,8 @@ def _main(status_holder):
 
     serial_off = config['serialport'].lower() == "off"
     if config['dns_servers']:
-        for flag, enabled in (("--attach", config['attach']), ("--console", config['console'])):
+        for flag, enabled in (("--attach", config['attach']), ("--console", config['console']),
+                              ("--mon off", config['qmon'].lower() == "off")):
             if enabled:
                 fatal("--dns-server conflicts with {}.".format(flag))
     if config['dry_run'] and config['attach']:
@@ -11922,6 +12031,10 @@ def _main(status_holder):
         "-m", config['mem'],
         "-netdev", netdev_args,
     ])
+    dns_filter = None
+    if config['dns_servers'] and not dns_is_static(config):
+        dns_filter = _DnsFilter(config['dns_servers'])
+        args_qemu.extend(dns_filter.qemu_args())
 
     # Disk: when we need bootindex, split into -drive + -device so we can set it
     # on the virtio-blk-pci device. bootindex only helps UEFI/EFI firmwares skip
@@ -14507,7 +14620,15 @@ def _main(status_holder):
             #      which drops empty AAAA (NODATA) replies for IPv4-only hosts and
             #      hangs getaddrinfo ~15s. So point resolv.conf at public DNS.
             # resolv.conf is re-asserted every iteration in case nwam rewrites it.
-            if config['dns_servers']:
+            if dns_filter:
+                if config['os'] in ('omnios', 'openindiana', 'solaris', 'tribblix'):
+                    run_guest_dns_script(ssh_base_cmd, SUNOS_DNS_WAIT)
+                dns_filter.stop(config['qmon'])
+                log_guest_dns(config['dns_servers'], dns_filter.changed)
+                if dns_filter.active:
+                    log("Warning: the QEMU monitor does not answer; the guest has no "
+                        "network after anyvm ends (--dns-server).")
+            elif config['dns_servers']:
                 set_guest_dns(config, ssh_base_cmd)
             elif config['os'] in ('omnios', 'openindiana', 'solaris', 'tribblix'):
                 debuglog(config['debug'], "[trace] waiting for dns/client and setting resolv.conf on {} ...".format(config['os']))
@@ -14887,6 +15008,8 @@ Host host
                     terminate_process(proxy_proc, "VNC Proxy")
             raise
         finally:
+            if dns_filter:
+                dns_filter.stop(config['qmon'])
             if supervisor:
                 supervisor.closing = True
                 tunnel_wait_stop.set()
