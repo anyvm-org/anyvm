@@ -4777,6 +4777,10 @@ STATIC_DNS_GUESTS = {
 
 
 def dns_is_static(config):
+    if config['os'] == "openindiana":
+        # Upstream's cloud image, with fixed servers in /etc/resolv.conf. The later
+        # releases are installed from the ISO and take the servers of the lease.
+        return config['release'].startswith("202510")
     if config['os'] not in STATIC_DNS_GUESTS:
         return False
     fixed_in = STATIC_DNS_GUESTS[config['os']]

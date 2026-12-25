@@ -223,7 +223,7 @@ class FilterTest(unittest.TestCase):
 class WhichWayTest(unittest.TestCase):
     def test_static(self):
         for os_name, builder, static in (
-                ("freebsd", "2.3.2", False), ("openindiana", "2.2.0", False),
+                ("freebsd", "2.3.2", False),
                 ("opnsense", "9.9.9", True), ("redox", "9.9.9", True),
                 ("libernt", "9.9.9", True), ("reactos", "2.0.3", False),
                 ("netbsd", "2.3.2", True), ("netbsd", "v2.3.2", True), ("netbsd", "", True),
@@ -231,7 +231,15 @@ class WhichWayTest(unittest.TestCase):
                 ("omnios", "2.1.4", True), ("omnios", "2.1.5", False),
                 ("tribblix", "2.0.8", True), ("tribblix", "2.1.0", False)):
             with self.subTest(os_name=os_name, builder=builder):
-                self.assertEqual(anyvm.dns_is_static({"os": os_name, "builder": builder}), static)
+                self.assertEqual(anyvm.dns_is_static(
+                    {"os": os_name, "release": "", "builder": builder}), static)
+
+    def test_static_openindiana(self):
+        for release, static in (("202510", True), ("202510-build", True), ("202604", False),
+                                ("202604-build", False), ("202610", False)):
+            with self.subTest(release=release):
+                self.assertEqual(anyvm.dns_is_static(
+                    {"os": "openindiana", "release": release, "builder": "2.1.6"}), static)
 
 
 class SshGuestTest(unittest.TestCase):

@@ -523,7 +523,7 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
 - `--dns-server <ip>`: DNS server (IPv4) the guest uses. Repeatable.
   - Example: `python3 anyvm.py --os freebsd --dns-server 1.1.1.1 --dns-server 8.8.8.8`
   - anyvm puts them into the DHCP replies that the guest gets while it boots. After a reboot inside the guest the default applies again.
-  - Set inside the guest once it is up instead: LiberNT, OPNsense, Redox (first server only), and the images before NetBSD 2.3.3, OmniOS 2.1.5 and Tribblix 2.0.9 (builder versions).
+  - Set inside the guest once it is up instead: LiberNT, OPNsense, OpenIndiana 202510, Redox (first server only), and the images before NetBSD 2.3.3, OmniOS 2.1.5 and Tribblix 2.0.9 (builder versions).
   - Conflicts with `--console`, `--attach` and `--mon off`.
   - Default: the host's DNS, through QEMU; `1.1.1.1` and `8.8.8.8` for the Solaris family.
 
