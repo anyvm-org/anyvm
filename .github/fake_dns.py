@@ -5,6 +5,10 @@
 It answers anyvm-dns.test with 203.0.113.53 and passes every other query on
 to the server given. It listens on 127.0.0.1:53, which is 192.168.122.2:53
 for a guest, so a guest that resolves the name uses --dns-server 192.168.122.2.
+
+libslirp 4.9.6 and later send port 53 of 192.168.122.2 to the host's own DNS
+servers instead. There, give another address of the host to listen on as the
+second argument, outside 127.0.0.0/8, and the same one to --dns-server.
 """
 import socket
 import socketserver
@@ -51,9 +55,10 @@ class TcpHandler(socketserver.StreamRequestHandler):
 
 
 def main():
+    address = (sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1", 53)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("127.0.0.1", 53))
-    tcp = socketserver.ThreadingTCPServer(("127.0.0.1", 53), TcpHandler)
+    sock.bind(address)
+    tcp = socketserver.ThreadingTCPServer(address, TcpHandler)
     threading.Thread(target=tcp.serve_forever, daemon=True).start()
     while True:
         try:

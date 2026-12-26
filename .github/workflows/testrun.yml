@@ -193,15 +193,21 @@ jobs:
       if: runner.os == 'Linux' || inputs.sync == 'scp'
       shell: bash
       run: |
+        dns=192.168.122.2
         case "$RUNNER_OS" in
           Linux) set -- sudo nohup python3 .github/fake_dns.py 127.0.0.53 ;;
-          macOS) set -- sudo python3 .github/fake_dns.py 1.1.1.1 ;;
+          macOS)
+            # Homebrew has a libslirp that does not pass port 53 of
+            # 192.168.122.2 on to 127.0.0.1 (see fake_dns.py).
+            dns=10.53.0.1
+            sudo ifconfig lo0 alias $dns/32
+            set -- sudo python3 .github/fake_dns.py 1.1.1.1 $dns ;;
           Windows) set -- python .github/fake_dns.py 1.1.1.1 ;;
         esac
         "$@" >/tmp/fake_dns.log 2>&1 &
         sleep 1
         [ -n "$(jobs -r)" ] || { cat /tmp/fake_dns.log; exit 1; }
-        echo "DNS_ARGS=--dns-server 192.168.122.2" >> "$GITHUB_ENV"
+        echo "DNS_ARGS=--dns-server $dns" >> "$GITHUB_ENV"
 
     - name: Test 
       id: test

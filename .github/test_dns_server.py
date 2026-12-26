@@ -449,6 +449,19 @@ class FakeDnsTest(unittest.TestCase):
                          (sock, query, ("127.0.0.1", 5353), "192.0.2.1"))
         self.assertEqual(thread.return_value.start.call_count, 2)
 
+    def test_listens_on_the_address_given(self):
+        for args, address in (([], "127.0.0.1"), (["10.53.0.1"], "10.53.0.1")):
+            sock = mock.Mock()
+            sock.recvfrom.side_effect = KeyboardInterrupt
+            with mock.patch.object(fake_dns.socket, "socket", return_value=sock), \
+                    mock.patch.object(sys, "argv", ["fake_dns.py", "192.0.2.1"] + args), \
+                    mock.patch.object(fake_dns.socketserver, "ThreadingTCPServer") as tcp, \
+                    mock.patch.object(fake_dns.threading, "Thread"):
+                with self.assertRaises(KeyboardInterrupt):
+                    fake_dns.main()
+            sock.bind.assert_called_once_with((address, 53))
+            tcp.assert_called_once_with((address, 53), fake_dns.TcpHandler)
+
     def test_other_names_go_to_the_upstream_server(self):
         query = b"\0" * 12 + b"\x05other\x04test\0" + b"\0\x01\0\x01"
         client = ("127.0.0.1", 5353)
