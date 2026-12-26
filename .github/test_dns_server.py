@@ -3,12 +3,16 @@ import importlib.util
 import os
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
+
+import fake_dns
 
 ANYVM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                      "anyvm.py")
@@ -421,6 +425,59 @@ class TelnetGuestTest(unittest.TestCase):
         # redox: no listener for a moment after a session has ended
         self.assertEqual(self.run_set([(False, "", 255), (True, "", 0)]),
                          "Guest DNS servers: 1.1.1.1")
+
+
+class FakeDnsTest(unittest.TestCase):
+    """The DNS server of the CI (fake_dns.py)."""
+
+    def test_client_that_left_does_not_stop_it(self):
+        # Windows reports a client that did not wait for its answer this way.
+        query = b"\x12\x34" + b"\0" * 10 + fake_dns.NAME + b"\0\x01\0\x01"
+        sock = mock.Mock()
+        sock.recvfrom.side_effect = [ConnectionResetError(10054, "reset"),
+                                     (query, ("127.0.0.1", 5353)), KeyboardInterrupt]
+        with mock.patch.object(fake_dns.socket, "socket", return_value=sock), \
+                mock.patch.object(sys, "argv", ["fake_dns.py", "192.0.2.1"]), \
+                mock.patch.object(fake_dns.socketserver, "ThreadingTCPServer") as tcp, \
+                mock.patch.object(fake_dns.threading, "Thread") as thread:
+            with self.assertRaises(KeyboardInterrupt):
+                fake_dns.main()
+        tcp.assert_called_once_with(("127.0.0.1", 53), fake_dns.TcpHandler)
+        self.assertEqual([c[1]["target"] for c in thread.call_args_list],
+                         [tcp.return_value.serve_forever, fake_dns.reply])
+        self.assertEqual(thread.call_args[1]["args"],
+                         (sock, query, ("127.0.0.1", 5353), "192.0.2.1"))
+        self.assertEqual(thread.return_value.start.call_count, 2)
+
+    def test_other_names_go_to_the_upstream_server(self):
+        query = b"\0" * 12 + b"\x05other\x04test\0" + b"\0\x01\0\x01"
+        client = ("127.0.0.1", 5353)
+        for received, sent in ((b"reply", [mock.call(b"reply", client)]),
+                               (socket.timeout(), [])):
+            sock = mock.Mock()
+            with mock.patch.object(fake_dns.socket, "socket") as upstream:
+                up = upstream.return_value.__enter__.return_value
+                up.recv.side_effect = [received]
+                fake_dns.reply(sock, query, client, "192.0.2.1")
+            up.sendto.assert_called_once_with(query, ("192.0.2.1", 53))
+            self.assertEqual(sock.sendto.mock_calls, sent)
+
+    def test_several_queries_on_one_tcp_connection(self):
+        # getent on FreeBSD: AAAA first, then A
+        head = b"\x12\x34\x01\x00\x00\x01" + b"\0" * 6 + fake_dns.NAME
+        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), fake_dns.TcpHandler) as server, \
+                mock.patch.object(sys, "argv", ["fake_dns.py", "192.0.2.1"]):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            with socket.create_connection(server.server_address, 10) as conn, \
+                    conn.makefile("rwb") as stream:
+                answers = []
+                for query in (head + b"\0\x1c\0\x01", head + b"\0\x01\0\x01"):
+                    stream.write(len(query).to_bytes(2, "big") + query)
+                    stream.flush()
+                    answers.append(stream.read(int.from_bytes(stream.read(2), "big")))
+            server.shutdown()
+        self.assertEqual([a[6:8] for a in answers], [b"\0\0", b"\0\x01"])
+        self.assertTrue(answers[1].endswith(bytes([203, 0, 113, 53])))
 
 
 if __name__ == "__main__":
