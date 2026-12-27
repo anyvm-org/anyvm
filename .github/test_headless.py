@@ -1137,6 +1137,321 @@ class MainHeadlessTests(unittest.TestCase):
                 if cached is not None:
                     self.assertEqual(cached_asset.read_bytes(), cached)
 
+    def test_snapshot_keeps_the_saved_uefi_variables(self):
+        for arch, name in (("x86_64", "OVMF_VARS"), ("aarch64", "QEMU_EFI_VARS"),
+                           ("riscv64", "RISCV_VIRT_VARS")):
+            with self.subTest(arch=arch):
+                saved = self.data_dir / "alpine" / "alpine-custom-{}.fd".format(name)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                saved.write_bytes(b"boot entries")
+                launched = []
+
+                def stop_at_launch(command, *rest, **kwargs):
+                    launched.append(command)
+                    raise OSError("stopped at launch")
+
+                self.launch.side_effect = stop_at_launch
+                self.invoke("--qcow2", str(self.image), "--arch", arch, "--uefi",
+                            "--firmware", str(self.firmware), "--snapshot",
+                            "--ssh-port", "off", "--vnc", "off")
+                self.assertEqual(len(launched), 1)
+                drives = " ".join(self.options(launched[0], "-drive"))
+                self.assertIn("alpine-custom-{}-snapshot.fd".format(name), drives)
+                self.assertEqual(saved.read_bytes(), b"boot entries")
+
+    def test_missing_guest_key_is_found_before_launch(self):
+        for option in (("--accept-vm-ssh",), ("--sync", "sshfs")):
+            with self.subTest(option=option):
+                code, _, stderr = self.invoke("--qcow2", str(self.image), "--vnc", "off", *option)
+                self.assertEqual(code, 1)
+                self.assertIn("Could not download the guest's id_rsa.pub", stderr)
+                self.launch.assert_not_called()
+                _, _, stderr = self.invoke("--dry-run", "--qcow2", str(self.image), "--vnc", "off", *option)
+                self.assertNotIn("id_rsa.pub", stderr)
+                # --console never sets ssh up, so it has no use for the key.
+                with mock.patch.object(AV, "launch_qemu", side_effect=OSError("launched")), \
+                        self.assertRaisesRegex(OSError, "launched"):
+                    self.invoke("--qcow2", str(self.image), "--console", *option)
+
+    def ssh_setup(self, *args, answer=None):
+        """Run up to the first ssh to the guest; returns the home directory.
+        With answer, that ssh returns it and the run goes on."""
+        class Reached(Exception):
+            pass
+
+        first_ssh = {"side_effect": Reached()} if answer is None else {"return_value": answer}
+
+        home = self.root / "my home"
+        home.mkdir(exist_ok=True)
+        data = self.root / "data dir"
+        key = data / "alpine" / "v2.9.0" / "alpine-3.24-host.id_rsa"
+        image = key.parent / "alpine-3.24.qcow2"
+        key.parent.mkdir(parents=True, exist_ok=True)
+        for path in (key, image, key.parent / "alpine-3.24-id_rsa.pub"):
+            path.write_text("content of {}\n".format(path.name))
+        self.launch.side_effect = None
+        self.launch.return_value = mock.Mock(pid=4321, **{"poll.return_value": None})
+        with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), \
+                mock.patch.object(AV.os, "getuid", mock.Mock(return_value=1000), create=True), \
+                mock.patch.object(AV, "download_file", mock.Mock(return_value=False)), \
+                mock.patch.object(AV, "check_url_exists", mock.Mock(return_value=True)), \
+                mock.patch.object(AV, "call_with_timeout", mock.Mock(**first_ssh)), \
+                mock.patch.object(AV.subprocess, "call", mock.Mock(
+                    side_effect=Reached() if answer is None else None, return_value=0)), \
+                mock.patch.object(AV.subprocess, "Popen", mock.Mock(side_effect=Reached())):
+            with self.assertRaises(Reached):
+                self.invoke("--builder", "2.9.0", "--release", "3.24", "--vnc", "off",
+                            "--data-dir", str(data), "--ssh-port", "10022", *args)
+        return home, key
+
+    def test_guest_config_names_the_port_of_the_host(self):
+        class Written(Exception):
+            pass
+
+        for args, detected, port in (((), "", 22), ((), "2200", 2200),
+                                     (("--host-ssh-port", "2222"), "2200", 2222)):
+            with self.subTest(args=args, detected=detected), \
+                    mock.patch.object(AV, "write_guest_ssh_config", side_effect=Written()) as write, \
+                    mock.patch.object(AV, "detect_host_ssh_port", return_value=detected), \
+                    mock.patch.object(AV, "sync_vm_time"), \
+                    mock.patch.object(AV.time, "sleep"), \
+                    self.assertRaises(Written):
+                self.ssh_setup("--accept-vm-ssh", *args, answer=(0, False))
+            self.assertIn("\n  Port {}\n".format(port), write.call_args[0][1])
+
+    def test_pull_after_the_guest_command_passes_the_excludes(self):
+        class Pulled(Exception):
+            pass
+
+        with mock.patch.object(AV, "sync_tar"), \
+                mock.patch.object(AV, "sync_tar_pull", side_effect=Pulled()) as pull, \
+                mock.patch.object(AV, "sync_vm_time"), \
+                mock.patch.object(AV.time, "sleep"), \
+                self.assertRaises(Pulled):
+            self.ssh_setup("--sync", "tar", "-v", str(self.root) + ":/work",
+                           "--sync-exclude", "keep.txt", "--", "df", "-h", answer=(0, False))
+        self.assertEqual(pull.call_args[1]["excludes"], ["keep.txt"])
+
+    def test_ssh_files_written_for_the_vm(self):
+        home, key = self.ssh_setup()
+        ssh_dir = home / ".ssh"
+        expected = "  IdentityFile {}\n".format(AV.ssh_config_path(str(key)))
+        for name in ("alpine-3.24.conf", "10022.conf"):
+            self.assertIn(expected, (ssh_dir / "config.d" / name).read_text())
+        include = "\nHost *\n  Include config.d/*.conf\n"
+        self.assertEqual((ssh_dir / "config").read_text(), include)
+
+        # The Include earlier versions added: it belongs to "Host work".
+        mine = "Host work\n  Port 7\n\nInclude config.d/*.conf\n"
+        (ssh_dir / "config").write_text(mine)
+        for _ in range(2):  # the second run finds what the first one added
+            self.ssh_setup()
+            self.assertEqual((ssh_dir / "config").read_text(), mine + include)
+        self.assertFalse((ssh_dir / "authorized_keys").exists())
+
+    def test_home_permissions_change_only_for_a_guest_that_logs_in(self):
+        with mock.patch.object(AV, "drop_foreign_write") as drop:
+            home, _ = self.ssh_setup()
+            drop.assert_not_called()
+            self.ssh_setup("--accept-vm-ssh")
+            drop.assert_called_once_with(str(home))
+        self.assertEqual((home / ".ssh" / "authorized_keys").read_text(),
+                         "content of alpine-3.24-id_rsa.pub\n")
+
+    def image_run(self, extract, *args, parts=True, ending=".zst"):
+        """Run up to launch_qemu() with an image that is still compressed."""
+        def download(url, dest, debug=False):
+            Path(dest).write_bytes(b"compressed")
+            return True
+
+        def optional_parts(url, base_path, debug=False):
+            return parts
+
+        def call(command, **kwargs):
+            if command[1:] == ["--version"]:
+                return 0
+            if ending == ".xz":
+                self.assertEqual(command[:3], ["xz", "-d", "-c"])
+                return extract(kwargs["stdout"])
+            self.assertEqual(command[:2], ["zstd", "-d"])
+            self.assertEqual(Path(command[2]).read_bytes(), b"compressed")
+            return extract(Path(command[4]))
+
+        self.launch.side_effect = OSError("stopped at launch")
+        with mock.patch.object(AV, "download_file", download), \
+                mock.patch.object(AV, "download_optional_parts", optional_parts), \
+                mock.patch.object(AV, "check_url_exists", lambda url, *rest: url.endswith(ending)), \
+                mock.patch.object(AV.subprocess, "call", call):
+            return self.invoke("--builder", "2.9.0", "--release", "3.24", "--ssh-port", "off",
+                               "--vnc", "off", *args)
+
+    def image_files(self):
+        return sorted(str(path.relative_to(self.root)).replace(os.sep, "/")
+                      for path in self.root.rglob("*") if ".qcow2" in path.name
+                      and path != self.image)
+
+    def test_image_appears_only_when_it_is_complete(self):
+        image = "data/alpine/v2.9.0/alpine-3.24.qcow2"
+
+        def killed(target):
+            target.write_bytes(b"half")
+            raise KeyboardInterrupt()
+
+        def corrupt(target):
+            target.write_bytes(b"half")
+            return 1
+
+        def complete(target):
+            target.write_bytes(b"whole image")
+            return 0
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.image_run(killed)
+        self.assertNotIn(image, self.image_files())
+        code, _, stderr = self.image_run(corrupt)
+        self.assertIn("zstd extraction failed", stderr)
+        self.assertNotIn(image, self.image_files())
+        self.assertNotIn(image + ".zst", self.image_files())
+        code, _, stderr = self.image_run(self.forbidden("extraction"), parts=False)
+        self.assertIn("Image download incomplete", stderr)
+        self.assertNotIn(image + ".zst", self.image_files())
+        code, _, stderr = self.image_run(complete)
+        self.assertIn("stopped at launch", stderr)
+        self.assertEqual((self.root / image).read_bytes(), b"whole image")
+
+    def test_extraction_without_an_image_stops_the_run(self):
+        _, _, stderr = self.image_run(lambda target: 0)
+        self.assertIn("Extraction failed", stderr)
+
+    def test_image_that_cannot_get_its_name_stops_the_run(self):
+        def complete(target):
+            target.write_bytes(b"whole image")
+            (target.parent / "alpine-3.24.qcow2").mkdir()
+            return 0
+
+        _, _, stderr = self.image_run(complete)
+        self.assertIn("Extraction failed", stderr)
+        self.launch.assert_not_called()
+
+    def test_xz_image_appears_only_when_it_is_complete(self):
+        image = self.data_dir / "alpine" / "v2.9.0" / "alpine-3.24.qcow2"
+        for rc in (1, 0):
+            with self.subTest(rc=rc):
+                _, _, stderr = self.image_run(lambda out: out.write(b"image") and rc, ending=".xz")
+                self.assertIn("xz extraction failed" if rc else "stopped at launch", stderr)
+                self.assertEqual(image.exists(), not rc)
+
+    def test_image_of_a_running_vm_is_not_replaced(self):
+        image = self.data_dir / "alpine" / "v2.9.0" / "alpine-3.24.qcow2"
+
+        def slower(target):
+            target.write_bytes(b"fresh image")
+            image.write_bytes(b"disk of the VM the other run started")
+            return 0
+
+        cached = self.root / "cache" / "alpine" / "v2.9.0" / "alpine-3.24.qcow2"
+        for args in ((), ("--cache-dir", str(self.root / "cache")),
+                     ("--snapshot", "--cache-dir", str(self.root / "cache"))):
+            with self.subTest(args=args):
+                for path in (image, cached):
+                    if path.exists():
+                        path.unlink()
+                _, _, stderr = self.image_run(slower, *args)
+                self.assertIn("stopped at launch", stderr)
+                self.assertEqual(image.read_bytes(), b"disk of the VM the other run started")
+                if args:
+                    self.assertEqual(cached.read_bytes(), b"fresh image")
+                self.assertEqual(len(self.image_files()), 2 if args else 1)
+
+    def test_pull_files_passes_the_excludes(self):
+        with mock.patch.object(AV, "_tar_pull_telnet", return_value=True) as pull, \
+                mock.patch.object(AV, "telnet_ready", return_value=True):
+            code, _, stderr = self.invoke(
+                "--attach", "--pull-files", "--ssh-port", "10022", "-v", str(self.root) + ":/work",
+                "--sync-exclude", "keep.txt", os_name="redox")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(pull.call_args[1]["excludes"], ["keep.txt"])
+
+    def test_cached_image_appears_only_when_it_is_complete(self):
+        cache = self.root / "cache"
+        image = self.data_dir / "alpine" / "v2.9.0" / "alpine-3.24.qcow2"
+        cached = cache / "alpine" / "v2.9.0" / "alpine-3.24.qcow2"
+
+        def complete(target):
+            target.write_bytes(b"whole image")
+            return 0
+
+        def cut_short(source, dest, **kwargs):
+            Path(dest).write_bytes(b"half")
+            raise OSError("no space left")
+
+        def killed(source, dest, **kwargs):
+            Path(dest).write_bytes(b"half")
+            self.assertNotIn(Path(dest), (image, cached))
+            raise KeyboardInterrupt()
+
+        with mock.patch.object(AV.shutil, "copy2", killed), self.assertRaises(KeyboardInterrupt):
+            self.image_run(complete, "--cache-dir", str(cache))
+        self.assertFalse(cached.exists())
+        self.assertFalse(image.exists())
+
+        with mock.patch.object(AV.shutil, "copy2", cut_short):
+            _, _, stderr = self.image_run(complete, "--cache-dir", str(cache))
+        self.assertIn("Caching image failed", stderr)
+        self.assertEqual(list(cached.parent.iterdir()), [])
+        self.assertFalse(image.exists())
+
+        _, _, stderr = self.image_run(complete, "--cache-dir", str(cache))
+        self.assertIn("stopped at launch", stderr)
+        self.assertEqual((image.read_bytes(), cached.read_bytes()), (b"whole image",) * 2)
+        image.unlink()
+
+        with mock.patch.object(AV.shutil, "copy2", cut_short):
+            _, _, stderr = self.image_run(self.forbidden("extraction"), "--cache-dir", str(cache))
+        self.assertIn("Copying cached image failed", stderr)
+        self.assertFalse(image.exists())
+        self.assertEqual(cached.read_bytes(), b"whole image")
+
+    def test_snapshot_moves_the_image_into_the_cache(self):
+        cache = self.root / "cache"
+
+        def complete(target):
+            target.write_bytes(b"whole image")
+            return 0
+
+        _, _, stderr = self.image_run(complete, "--snapshot", "--cache-dir", str(cache))
+        self.assertIn("stopped at launch", stderr)
+        self.assertEqual(self.image_files(), ["cache/alpine/v2.9.0/alpine-3.24.qcow2"])
+
+    def test_data_directory_is_no_cache(self):
+        # The VM would write to the image that the cache keeps.
+        def complete(target):
+            target.write_bytes(b"whole image")
+            return 0
+
+        # A folder that ends like a compressed image loses its ending.
+        for data_dir in (self.data_dir, self.root / "data.xz"):
+            with self.subTest(data_dir=data_dir.name):
+                _, _, stderr = self.image_run(complete, "--cache-dir", str(self.data_dir),
+                                              "--data-dir", str(data_dir))
+                self.assertIn("Caching image failed", stderr)
+                self.launch.assert_not_called()
+
+    def test_failed_move_into_the_cache_leaves_nothing_there(self):
+        def cut_short(source, dest):
+            Path(dest).write_bytes(b"half")
+            raise OSError("no space left")
+
+        def complete(target):
+            target.write_bytes(b"whole image")
+            return 0
+
+        cache = self.root / "cache"
+        with mock.patch.object(AV.shutil, "move", cut_short):
+            _, _, stderr = self.image_run(complete, "--snapshot", "--cache-dir", str(cache))
+        self.assertIn("Caching image failed", stderr)
+        self.assertEqual([p for p in cache.rglob("*") if p.is_file()], [])
+
     def test_status_file_may_not_name_a_boot_asset(self):
         cache = self.root / "cache"
         for root in (self.data_dir, cache):

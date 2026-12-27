@@ -5,6 +5,7 @@ from __future__ import print_function
 import sys
 import os
 import platform
+import posixpath
 import signal
 import subprocess
 import time
@@ -26,12 +27,15 @@ import struct
 import stat
 import collections
 import ssl
+import errno
+import atexit
+import binascii
 import ipaddress
 
 # Python 2/3 compatibility for urllib and input
 try:
     # Python 3
-    from urllib.request import urlopen, Request, urlretrieve
+    from urllib.request import urlopen, Request
     from urllib.request import ProxyHandler, build_opener, install_opener
     from urllib.request import HTTPHandler, HTTPSHandler, proxy_bypass
     from urllib.request import HTTPRedirectHandler
@@ -49,29 +53,6 @@ except ImportError:
     # The native SOCKS5 client below needs the Python 3 http.client /
     # ssl.SSLContext plumbing; disable it on Python 2.
     http_client = None
-    
-    def urlretrieve(url, filename, reporthook=None):
-        try:
-            u = urlopen(url)
-            total_size = 0
-            try:
-                total_size = int(u.headers.get('Content-Length'))
-            except Exception:
-                total_size = 0
-            block_num = 0
-            with open(filename, 'wb') as f:
-                while True:
-                    chunk = u.read(8192)
-                    if not chunk:
-                        if reporthook:
-                            reporthook(block_num, 8192, total_size)
-                        break
-                    f.write(chunk)
-                    if reporthook:
-                        reporthook(block_num, len(chunk), total_size)
-                    block_num += 1
-        except Exception as e:
-            raise e
     
     try:
         input_func = raw_input
@@ -3531,6 +3512,12 @@ def setup_download_proxy():
             scheme, _proxy_url_for_log(socks[scheme][1])))
 
 
+# Seconds a download may wait for the server at any one point (connect, or
+# the next bytes). Without it a connection that goes silent hangs the run
+# forever; with it the retries below take over.
+DOWNLOAD_TIMEOUT = 60
+
+
 def fetch_url_content(url, debug=False, headers=None):
     return fetch_url_content_ex(url, debug, headers)[0]
 
@@ -3561,7 +3548,7 @@ def fetch_url_content_ex(url, debug=False, headers=None):
                     for hk, hv in headers.items():
                         req.add_header(hk, hv)
                 try:
-                    resp = urlopen(req)
+                    resp = urlopen(req, timeout=DOWNLOAD_TIMEOUT)
                     try:
                         data = resp.read()
                     finally:
@@ -3624,7 +3611,7 @@ def get_remote_file_info(url, debug=False):
         except Exception:
             pass
     try:
-        resp = urlopen(req)
+        resp = urlopen(req, timeout=DOWNLOAD_TIMEOUT)
         length = int(resp.headers.get('Content-Length', '0'))
         accept_ranges = resp.headers.get('Accept-Ranges', '').lower() == 'bytes'
         debuglog(debug, "HEAD {} -> length {}, accept_ranges {}".format(url, length, accept_ranges))
@@ -3672,12 +3659,73 @@ def check_url_exists(url, debug=False):
     # three minutes of API retries then surfaced as "Unsupported OS".
     return probe_url(url, debug) is True
 
+def partial_path(dest):
+    """Name to write dest's content under until it is complete; os.replace()
+    it over dest then. The checks for an existing file are bare
+    os.path.exists() calls, so a file cut short must never carry dest's own
+    name. The name is unique, because two runs may fetch the same file at
+    once. The file is removed when this run ends without renaming it, and a
+    day later when the run was killed."""
+    directory, name = os.path.split(dest)
+    ours = re.compile(re.escape(name) + r"(\.part\.\d+-[0-9a-f]{8})+\Z")
+    try:
+        for entry in os.listdir(directory or "."):
+            if ours.match(entry):
+                old = os.path.join(directory, entry)
+                # copy2 and zstd give a new file the mtime of its source;
+                # ctime still tells when it was made.
+                info = os.stat(old)
+                if time.time() - max(info.st_mtime, info.st_ctime) > 24 * 3600:
+                    os.remove(old)
+    except OSError:
+        pass
+    part = "{}.part.{}-{}".format(dest, os.getpid(), binascii.hexlify(os.urandom(4)).decode("ascii"))
+    atexit.register(remove_quietly, part)
+    return part
+
+
+def remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def publish_image(part, dest):
+    """Give a complete image its name, unless another run was faster: its VM
+    may already be writing to that file."""
+    try:
+        os.link(part, dest)  # unlike a rename, this never replaces a file
+    except OSError:
+        try:
+            other = os.stat(dest)
+        except FileNotFoundError:
+            # No hard links here, or dest is a symlink that leads nowhere.
+            os.replace(part, dest)
+        else:
+            if not stat.S_ISREG(other.st_mode):
+                raise
+    remove_quietly(part)
+
+
+def copy_complete(src, dest):
+    """copy2 an image to dest, which appears only when it is complete."""
+    part = partial_path(dest)
+    try:
+        shutil.copy2(src, part)
+        publish_image(part, dest)
+    except BaseException:
+        remove_quietly(part)
+        raise
+
+
 def download_file_multithread(url, dest, total_size, show_progress, debug=False):
-    tmp_dest = dest + ".part"
+    tmp_dest = partial_path(dest)
     try:
         with open(tmp_dest, 'wb') as f:
             f.truncate(total_size)
     except IOError:
+        remove_quietly(tmp_dest)
         return False
 
     num_threads = min(4, max(1, total_size // (8 * 1024 * 1024)))
@@ -3723,7 +3771,7 @@ def download_file_multithread(url, dest, total_size, show_progress, debug=False)
                     req.add_header('User-Agent', 'python-qemu-script')
                     req.add_header('Range', 'bytes={}-{}'.format(start + got, end))
                     try:
-                        resp = urlopen(req)
+                        resp = urlopen(req, timeout=DOWNLOAD_TIMEOUT)
                     except Exception as exc:
                         debuglog(debug, "worker range {}-{} attempt {} open failed: {}".format(
                             start, end, attempts, exc))
@@ -3788,10 +3836,7 @@ def download_file_multithread(url, dest, total_size, show_progress, debug=False)
         sys.stdout.flush()
 
     if errors or stop_event.is_set():
-        try:
-            os.remove(tmp_dest)
-        except OSError:
-            pass
+        remove_quietly(tmp_dest)
         debuglog(debug, "multithread download failed; errors: {}".format(errors))
         return False
 
@@ -3801,11 +3846,14 @@ def download_file_multithread(url, dest, total_size, show_progress, debug=False)
         else:
             shutil.move(tmp_dest, dest)
     except Exception:
+        remove_quietly(tmp_dest)
         return False
     debuglog(debug, "multithread download succeeded: {}".format(dest))
     return True
 
 def download_file(url, dest, debug=False):
+    """Download url to dest. True on success; on failure dest is not created,
+    and a file already there is left as it was."""
     log("Downloading " + url)
     show_progress = sys.stdout.isatty()
 
@@ -3818,28 +3866,46 @@ def download_file(url, dest, debug=False):
     else:
         debuglog(debug, "range not supported or size unknown (size {}, can_range {})".format(size, can_range))
 
-    def make_progress_hook():
-        if not show_progress:
-            return None
-        last_msg = {'percent': -1}
+    last_percent = [-1]
 
-        def hook(block_num, block_size, total_size):
-            downloaded = block_num * block_size
-            if total_size > 0:
-                percent = min(100, int(downloaded * 100 / total_size))
-                if percent == last_msg['percent']:
-                    return
-                last_msg['percent'] = percent
-                sys.stdout.write("\r  {:3d}% ({:.1f}/{:.1f} MB)".format(
-                    percent,
-                    downloaded / (1024 * 1024.0),
-                    total_size / (1024 * 1024.0)
-                ))
-            else:
-                sys.stdout.write("\r  {:.1f} MB".format(downloaded / (1024 * 1024.0)))
-            sys.stdout.flush()
+    def update_progress(got, total_size):
+        if total_size > 0:
+            percent = min(100, int(got * 100 / total_size))
+            if percent == last_percent[0]:
+                return
+            last_percent[0] = percent
+            sys.stdout.write("\r  {:3d}% ({:.1f}/{:.1f} MB)".format(
+                percent,
+                got / (1024 * 1024.0),
+                total_size / (1024 * 1024.0)
+            ))
+        else:
+            sys.stdout.write("\r  {:.1f} MB".format(got / (1024 * 1024.0)))
+        sys.stdout.flush()
 
-        return hook
+    part = partial_path(dest)
+
+    def fetch_once():
+        resp = urlopen(url, timeout=DOWNLOAD_TIMEOUT)
+        try:
+            # An early close of the connection reads like the end of the
+            # file, so compare with the size the server gave, if any.
+            expected = max(int(resp.headers.get('Content-Length') or 0), size)
+            got = 0
+            with open(part, 'wb') as f:
+                while True:
+                    chunk = resp.read(128 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+                    if show_progress:
+                        update_progress(got, expected)
+        finally:
+            resp.close()
+        if got == 0 or (expected > 0 and got != expected):
+            raise IOError("got {} of {} bytes".format(got, expected))
+        os.replace(part, dest)
 
     # Five tries two seconds apart covered ~10s, which is less than a GitHub
     # release-CDN hiccup actually lasts: on 2026-08-31 a burst of HTTP 504s
@@ -3852,17 +3918,15 @@ def download_file(url, dest, debug=False):
     # should not pay a retry budget to be told the same thing six times.
     attempts = 6
     for i in range(attempts):
-        hook = make_progress_hook()
         try:
-            if hook:
-                urlretrieve(url, dest, hook)
+            fetch_once()
+            if show_progress:
                 sys.stdout.write("\n")
-            else:
-                urlretrieve(url, dest)
             return True
         except Exception as exc:
+            remove_quietly(part)
             debuglog(debug, "single-thread attempt {} failed: {}".format(i + 1, exc))
-            if hook:
+            if show_progress:
                 sys.stdout.write("\n")
             if isinstance(exc, HTTPError) and exc.code == 404:
                 debuglog(debug, "404 is definitive; not retrying " + url)
@@ -3938,11 +4002,16 @@ def append_url_to_file(url, dest_path, debug=False):
                     f_main.truncate(start_pos)
                     got = 0
             try:
-                resp = urlopen(req)
+                resp = urlopen(req, timeout=DOWNLOAD_TIMEOUT)
             except Exception as exc:
                 debuglog(debug, "failed to open {} (attempt {}): {}".format(url, attempt, exc))
                 time.sleep(2)
                 continue
+            if got and resp.getcode() != 206:
+                # The server ignored the Range header and sends the whole
+                # part again.
+                f_main.truncate(start_pos)
+                got = 0
             if total_size <= 0 and not got:
                 # The HEAD in get_remote_file_info failed (it returns 0 then),
                 # so take the size from this full GET instead -- without it a
@@ -3951,10 +4020,12 @@ def append_url_to_file(url, dest_path, debug=False):
                     total_size = int(resp.headers.get('Content-Length') or 0)
                 except (TypeError, ValueError):
                     total_size = 0
+            complete = False
             try:
                 while True:
                     chunk = resp.read(1024 * 1024)
                     if not chunk:
+                        complete = True
                         break
                     f_main.write(chunk)
                     got += len(chunk)
@@ -3966,7 +4037,7 @@ def append_url_to_file(url, dest_path, debug=False):
                     resp.close()
                 except Exception:
                     pass
-            if total_size > 0 and got < total_size:
+            if got < max(total_size, 1) or (total_size <= 0 and not complete):
                 debuglog(debug, "append {} attempt {} short: got {} of {} bytes; resuming".format(
                     url, attempt, got, total_size))
                 time.sleep(2)
@@ -5974,7 +6045,8 @@ def fetch_firmware_url(url, vm_dir, vm_name, debug=False, offline=False):
     Nothing pins what the URL serves, so a failed download is fatal instead
     of falling back to a firmware the user did not ask for."""
     name = os.path.basename(unquote(urlsplit(url).path))
-    name = re.sub(r"[^A-Za-z0-9._+-]", "_", name) or "firmware.fd"
+    # Not all of a very long name: a partial name has to fit too.
+    name = re.sub(r"[^A-Za-z0-9._+-]", "_", name)[-100:] or "firmware.fd"
     key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
     dest = os.path.join(vm_dir, "{}-firmware-{}-{}".format(vm_name, key, name))
     if os.path.isfile(dest) and os.path.getsize(dest) > 0:
@@ -5985,16 +6057,8 @@ def fetch_firmware_url(url, vm_dir, vm_name, debug=False, offline=False):
               "use --firmware <path> to supply a local file.".format(dest))
     if not os.path.isdir(vm_dir):
         os.makedirs(vm_dir)
-    # pid-suffixed like ensure_mynfsd, so concurrent first runs cannot
-    # clobber each other's partial file.
-    tmp = "{}.part.{}".format(dest, os.getpid())
-    if not download_file(url, tmp, debug) or os.path.getsize(tmp) == 0:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    if not download_file(url, dest, debug):
         fatal("Could not download the --firmware image from {}".format(url))
-    os.replace(tmp, dest)
     debuglog(debug, "--firmware {} downloaded to {}".format(url, dest))
     return dest
 
@@ -7533,6 +7597,51 @@ def interactive_telnet(host_port, connect_timeout=10):
     sys.stdout.write("\n")
 
 
+def _copy_to_9p(src, dst, parents=()):
+    """Copy a file or a directory tree for the 9p push. Returns how many
+    entries did not arrive; a mode or time that the guest refuses is only
+    logged. `parents` are the real paths of the directories above src."""
+    try:
+        mode = os.stat(src).st_mode
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            log("Warning: 9p copy {} failed: {}".format(src, e))
+            return 1
+        mode = 0  # a symlink that leads nowhere
+    failures = 0
+    try:
+        if stat.S_ISDIR(mode):
+            real = os.path.realpath(src)
+            if real in parents:
+                log("Warning: 9p copy skipping {}: a link to a directory above it.".format(src))
+                return 0
+            os.makedirs(dst, exist_ok=True)
+            for name in os.listdir(src):
+                failures += _copy_to_9p(os.path.join(src, name), os.path.join(dst, name),
+                                        parents + (real,))
+        elif stat.S_ISREG(mode):
+            with open(src, "rb") as fin:
+                try:
+                    fout = open(dst, "wb")
+                except PermissionError:
+                    # Read-only from an earlier push, as git's pack files are.
+                    remove_quietly(dst)
+                    fout = open(dst, "wb")
+                with fout:
+                    shutil.copyfileobj(fin, fout, 1024 * 1024)
+        else:
+            log("Warning: 9p copy skipping {}: not a file or directory.".format(src))
+            return 0
+    except OSError as e:
+        log("Warning: 9p copy {} failed: {}".format(src, e))
+        return failures + 1
+    try:
+        shutil.copystat(src, dst)
+    except OSError as e:
+        log("Warning: 9p copy {}: mode and time not kept: {}".format(src, e))
+    return failures
+
+
 def sync_9p(host_port, vhost, vguest, debug=False, excludes=None):
     """Mount the guest's exportfs 9P share and copy `vhost` into `vguest`.
 
@@ -7588,8 +7697,7 @@ def sync_9p(host_port, vhost, vguest, debug=False, excludes=None):
         try:
             os.makedirs(dest, exist_ok=True)
         except OSError as e:
-            log("Warning: cannot create {} in guest over 9p: {}".format(vguest, e))
-            return
+            fatal("cannot create {} in guest over 9p: {}".format(vguest, e))
         skip = set()
         for e in (excludes or []):
             # Only top-level names are meaningful here: this copies the
@@ -7597,25 +7705,21 @@ def sync_9p(host_port, vhost, vguest, debug=False, excludes=None):
             top = e.replace(os.sep, '/').strip('/').split('/')[0]
             if top:
                 skip.add(top)
+        failures = 0
         if os.path.isdir(vhost):
             for entry in os.listdir(vhost):
                 if entry in skip:
                     debuglog(debug, "9p sync skipping excluded {}".format(entry))
                     continue
-                src = os.path.join(vhost, entry)
-                dst = os.path.join(dest, entry)
-                try:
-                    if os.path.isdir(src):
-                        shutil.copytree(src, dst, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(src, dst)
-                except OSError as e:
-                    log("Warning: 9p copy {} failed: {}".format(src, e))
+                failures += _copy_to_9p(os.path.join(vhost, entry), os.path.join(dest, entry),
+                                        (os.path.realpath(vhost),))
         else:
-            try:
-                shutil.copy2(vhost, dest)
-            except OSError as e:
-                log("Warning: 9p copy {} failed: {}".format(vhost, e))
+            failures += _copy_to_9p(vhost, os.path.join(dest, os.path.basename(vhost)))
+        if failures:
+            # As for the mount above. Going on would also let the copy-back
+            # put the guest's old or cut-off version over the host's file.
+            fatal("9p sync failed for {} -> {}. The guest does not have all "
+                  "your files, so the run was stopped here.".format(vhost, vguest))
         log("9p sync complete.")
     finally:
         subprocess.call(sudo + ["umount", mnt], stdout=DEVNULL, stderr=DEVNULL)
@@ -7632,17 +7736,20 @@ def _replace_file(src, dst):
     a mode-444 file -- which is exactly what git's pack files are, so the
     first 9P copy-back over a checked-out repo died on
     .git/objects/pack/*.idx. tar and rsync do not hit this because they
-    replace the entry rather than write into it; do the same."""
-    if os.path.lexists(dst):
-        try:
+    replace the entry rather than write into it; do the same. The copy goes
+    to a temporary file first, so that a source that cannot be read (a lost
+    9P connection) leaves dst as it was."""
+    fd, tmp = tempfile.mkstemp(prefix=".anyvm-", dir=os.path.dirname(dst) or ".")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        if IS_WINDOWS and os.path.lexists(dst):
+            # Windows refuses to replace a read-only file.
             os.chmod(dst, 0o644)
-        except OSError:
-            pass
-        try:
-            os.remove(dst)
-        except OSError:
-            pass
-    shutil.copy2(src, dst)
+        os.replace(tmp, dst)
+    except BaseException:
+        remove_quietly(tmp)
+        raise
 
 
 def _copytree_replacing(src, dst):
@@ -7842,6 +7949,41 @@ def find_host_tar():
     return _host_tar_cache[0]
 
 
+def _exclude_paths(excludes):
+    """--sync-exclude values in one form: "a/b", not "./a//b/". A "." is
+    the whole directory."""
+    paths = [e.replace(os.sep, '/').strip('/') for e in (excludes or [])]
+    return [posixpath.normpath(path) for path in paths if path]
+
+
+def _tar_exclude_args(tar, excludes):
+    """--exclude arguments for the host tar. `excludes` are /-separated paths
+    relative to the shared directory, and only those paths are meant: left
+    to itself bsdtar also drops "sub/cache" for "cache". Guests name the
+    entries "./cache" or "cache", so both forms have to match. Option and
+    pattern are one argument: Git for Windows expands a lone "./.git/*"."""
+    rels = _exclude_paths(excludes)
+    if not rels:
+        return []
+    if "." in rels:
+        return ["--exclude=*"]
+    try:
+        version = subprocess.check_output([tar, "--version"], stderr=DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        version = b""
+    args = []
+    if b"bsdtar" in version:
+        for rel in rels:
+            args.extend(["--exclude=^" + rel, "--exclude=^" + rel + "/*"])
+    else:
+        if b"GNU tar" in version:
+            args.append("--anchored")
+        for rel in rels:
+            for name in ("./" + rel, rel):
+                args.extend(["--exclude=" + name, "--exclude=" + name + "/*"])
+    return args
+
+
 def _tar_create_cmd(tar, vhost, excludes=None):
     """argv for the host tar that streams vhost as a ustar archive to
     stdout. `excludes` are /-separated paths relative to vhost."""
@@ -7850,14 +7992,7 @@ def _tar_create_cmd(tar, vhost, excludes=None):
     else:
         base, item = (os.path.dirname(vhost) or "."), os.path.basename(vhost)
     cmd = [tar, "-cf", "-", "--format=ustar"]
-    for rel in (excludes or []):
-        rel = rel.replace(os.sep, '/').strip('/')
-        if not rel:
-            continue
-        # Entries are named "./<rel>/..." (the -C base + "." form). GNU tar
-        # and bsdtar anchor/expand exclusion patterns differently; the pair
-        # covers the directory itself and its contents on both.
-        cmd.extend(["--exclude", "./" + rel, "--exclude", "./" + rel + "/*"])
+    cmd.extend(_tar_exclude_args(tar, excludes))
     cmd.extend(["-C", base, item])
     return cmd
 
@@ -7899,20 +8034,29 @@ def _write_archive_to(writer, vhost, excludes=None, os_name=None):
     return True
 
 
-def _host_tar_extract_pump(tar, reader, dest):
+# Header types that never have file data after them, whatever their size
+# field says.
+_TAR_NO_DATA_TYPES = (tarfile.LNKTYPE, tarfile.SYMTYPE, tarfile.CHRTYPE,
+                      tarfile.BLKTYPE, tarfile.DIRTYPE, tarfile.FIFOTYPE)
+
+
+def _host_tar_extract_pump(tar, reader, dest, excludes=None):
     """Feed bytes from reader.read() into a host `tar -xf - -C dest` child.
 
     The pump tracks the archive structure itself and stops at the
-    end-of-archive marker (two consecutive all-zero 512-byte blocks): GNU
+    end-of-archive marker (two consecutive all-zero 512-byte blocks where a
+    header is due; inside a file they are data): GNU
     tar reading a pipe blocks until it fills a whole 10240-byte record, so
     an archive whose producer pads less (busybox tar) would otherwise leave
     tar -- and this pump -- waiting on bytes that never come. Closing tar's
     stdin at the marker resolves that: tar sees EOF on a complete archive
     and exits 0. Anything the remote shell prints after the marker (prompt
-    bytes, padding) is deliberately not fed to tar. True on tar rc 0."""
+    bytes, padding) is deliberately not fed to tar. True on tar rc 0, unless
+    the stream ended before the marker: tar accepts an archive that is cut
+    between two entries."""
     try:
-        p = subprocess.Popen([tar, "-xf", "-", "-C", dest],
-                             stdin=subprocess.PIPE)
+        p = subprocess.Popen([tar, "-xf", "-"] + _tar_exclude_args(tar, excludes)
+                             + ["-C", dest], stdin=subprocess.PIPE)
     except OSError as exc:
         log("Warning: could not run the host tar for extraction: {}".format(exc))
         return False
@@ -7923,6 +8067,8 @@ def _host_tar_extract_pump(tar, reader, dest):
     pend = bytearray()
     zeros = 0
     eoa = False
+    data_left = 0  # bytes of file data (padded) before the next header
+    tracking = True
     zero_block = b"\x00" * 512
     try:
         while not eoa:
@@ -7930,34 +8076,56 @@ def _host_tar_extract_pump(tar, reader, dest):
             if not chunk:
                 break
             p.stdin.write(chunk)
+            if not tracking:
+                continue
             pend.extend(chunk)
-            while len(pend) >= 512:
-                if bytes(pend[:512]) == zero_block:
+            while pend:
+                if data_left:
+                    step = min(data_left, len(pend))
+                    del pend[:step]
+                    data_left -= step
+                    continue
+                if len(pend) < 512:
+                    break
+                block = bytes(pend[:512])
+                del pend[:512]
+                if block == zero_block:
                     zeros += 1
                     if zeros >= 2:
                         eoa = True
                         break
-                else:
-                    zeros = 0
-                del pend[:512]
+                    continue
+                zeros = 0
+                try:
+                    info = tarfile.TarInfo.frombuf(block, "utf-8", "surrogateescape")
+                except tarfile.HeaderError:
+                    # Not an archive we can follow: leave the verdict to tar.
+                    tracking = False
+                    break
+                if info.type not in _TAR_NO_DATA_TYPES:
+                    data_left = (info.size + 511) // 512 * 512
     except OSError:
         # tar finished the archive and exited; the broken pipe is the
         # expected end signal, and the rc below is the real verdict.
-        pass
+        tracking = False
     try:
         p.stdin.close()
     except OSError:
         pass
-    return p.wait() == 0
+    rc = p.wait()
+    if rc == 0 and tracking and not eoa:
+        log("Warning: the archive from the guest ended before its end marker.")
+        return False
+    return rc == 0
 
 
-def _extract_from_reader(reader, dest):
+def _extract_from_reader(reader, dest, excludes=None):
     """Extract a tar stream arriving via reader.read() into dest, with the
     host tar when available and tarfile otherwise."""
     tar = find_host_tar()
     if tar:
-        return _host_tar_extract_pump(tar, reader, dest)
-    return _tar_extract_stream(reader, dest)
+        return _host_tar_extract_pump(tar, reader, dest, excludes)
+    return _tar_extract_stream(reader, dest, excludes)
 
 
 # Windows-family guests cannot create every name a POSIX host can archive,
@@ -8037,9 +8205,7 @@ def _tar_write_dir(tf, vhost, excludes=None, os_name=None):
     bytes, files over 8GB) are warned about and skipped instead of aborting
     the whole stream, as are entries the guest could not create (see
     _dos_name_problem) and, on those guests, symlinks."""
-    ex = set()
-    for e in (excludes or []):
-        ex.add(e.replace(os.sep, '/').strip('/'))
+    ex = set(_exclude_paths(excludes))
 
     dos = _guest_uses_dos_names(os_name)
 
@@ -8081,28 +8247,55 @@ def _tar_write_dir(tf, vhost, excludes=None, os_name=None):
             else:
                 add_one(child, childrel)
 
+    if "." in ex:
+        return
     if os.path.isdir(vhost):
         walk(vhost, "")
     else:
         add_one(vhost, os.path.basename(vhost))
 
 
-def _tar_extract_stream(fileobj, dest):
-    """Extract a tar stream from `fileobj` into dest. Returns True when the
+class _EndMarkerTarInfo(tarfile.TarInfo):
+    """Notes on the TarFile that the end-of-archive marker was read. Without
+    it tarfile accepts an archive that is cut between two entries."""
+    @classmethod
+    def fromtarfile(cls, tf):
+        try:
+            return super(_EndMarkerTarInfo, cls).fromtarfile(tf)
+        except tarfile.EOFHeaderError:
+            tf.end_marker_read = True
+            raise
+
+
+def _tar_extract_stream(fileobj, dest, excludes=None):
+    """Extract a tar stream from `fileobj` into dest, without the entries
+    `excludes` names (see _tar_exclude_args). Returns True when the
     archive's end-of-record marker was reached cleanly."""
+    ex = _exclude_paths(excludes)
+    below = tuple(e + "/" for e in ex)
+
+    def wanted(tf):
+        for member in tf:
+            name = posixpath.normpath(member.name)
+            if "." not in ex and name not in ex and not name.startswith(below):
+                yield member
+
     try:
-        tf = tarfile.open(fileobj=fileobj, mode='r|*')
+        tf = tarfile.open(fileobj=fileobj, mode='r|*', tarinfo=_EndMarkerTarInfo)
     except (tarfile.TarError, OSError, EOFError) as exc:
         log("Warning: tar sync could not read the archive stream: {}".format(exc))
         return False
     try:
         try:
-            tf.extractall(dest, filter='tar')
+            tf.extractall(dest, members=wanted(tf), filter='tar')
         except TypeError:
             # tarfile before the extraction-filter backports (3.8.17,
             # 3.9.17, 3.10.12, 3.11.4) has no filter= parameter.
-            tf.extractall(dest)
+            tf.extractall(dest, members=wanted(tf))
         tf.close()
+        if not getattr(tf, "end_marker_read", False):
+            log("Warning: the archive from the guest ended before its end marker.")
+            return False
         return True
     except (tarfile.TarError, OSError, EOFError) as exc:
         log("Warning: tar sync extraction failed: {}".format(exc))
@@ -8165,7 +8358,121 @@ def _tar_push_ssh(ssh_cmd, vhost, vguest, excludes=None, os_name=None):
     return p.wait() == 0 and ok
 
 
-def _tar_pull_ssh(ssh_cmd, vhost, vguest, os_name=None):
+def drop_foreign_write(path):
+    """Take the write permission on `path` away from group and others. The
+    other bits stay: whether others may read it is the user's choice."""
+    if IS_WINDOWS:
+        return
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        if mode & 0o022:
+            os.chmod(path, mode & ~0o022)
+    except OSError as exc:
+        log("Warning: could not change the permissions of {}: {}".format(path, exc))
+
+
+def ssh_config_path(path):
+    """`path` as a value in an ssh_config file. An unquoted space there is a
+    syntax error, which stops ssh for every host, not only for the VM; "%"
+    starts a token and a backslash an escape."""
+    if IS_WINDOWS:
+        path = path.replace("\\", "/")
+    return '"{}"'.format(path.replace("%", "%%"))
+
+
+def includes_vm_configs(content):
+    """True when this ~/.ssh/config text needs no Include for the files anyvm
+    writes to config.d. One inside a "Host foo" block counts for foo alone.
+    The exact line anyvm used to append needs another one then. Any other is
+    the user's choice: files meant for foo could change every other host."""
+    folders = ("config.d", "~/.ssh/config.d",
+               os.path.join(os.path.expanduser("~"), ".ssh", "config.d"))
+    places = [folder + files for folder in folders for files in ("/*", "/*.conf")]
+    in_folders = tuple(folder + "/" for folder in folders)
+    every_host = True
+    users_choice = False
+    for line in content.splitlines():
+        words = re.sub(r"(^|\s)#.*", "", line).replace("=", " ", 1).replace('"', " ").split()
+        if not words:
+            continue
+        keyword, values = words[0].lower(), words[1:]
+        if keyword == "host":
+            every_host = "*" in values and not any(v.startswith("!") for v in values)
+        elif keyword == "match":
+            every_host = [v.lower() for v in values] == ["all"]
+        elif keyword == "include":
+            values = [posixpath.normpath(v) for v in values]
+            if every_host and any(v in places for v in values):
+                return True
+            if (any(v.startswith(in_folders) for v in values)
+                    and line != "Include config.d/*.conf"):
+                users_choice = True
+    return users_choice
+
+
+GUEST_SSH_CONFIG_BEGIN = "# BEGIN anyvm"
+GUEST_SSH_CONFIG_END = "# END anyvm"
+# What anyvm wrote as the whole file before it kept the rest of the guest's.
+_OLD_GUEST_SSH_CONFIG_RE = re.compile(
+    r"\A\nStrictHostKeyChecking=no\n\nHost host\n  HostName  192\.168\.122\.2\n"
+    r"(?:  Port \d+\n)?  User [^\n]*\n  ServerAliveInterval 10\n")
+
+
+def merge_guest_ssh_config(current, block):
+    """The guest's ssh config with `block` as its first part, where it wins
+    over later values, and the rest of `current` kept. The block ends with
+    "Host *", so options the rest starts with still count for every host."""
+    rest = _OLD_GUEST_SSH_CONFIG_RE.sub("", current)
+    rest = re.sub("(?ms)^{}$.*?^{}$\n?".format(GUEST_SSH_CONFIG_BEGIN, GUEST_SSH_CONFIG_END),
+                  "", rest)
+    return "{}\n{}\nHost *\n{}\n{}".format(
+        GUEST_SSH_CONFIG_BEGIN, block, GUEST_SSH_CONFIG_END, rest)
+
+
+def write_guest_ssh_config(ssh_cmd, block):
+    """Put `block` into the guest's ~/.ssh/config, see merge_guest_ssh_config.
+    A config that cannot be read is left alone, and the new one replaces it
+    only after it has arrived completely."""
+    def run(command, data=b""):
+        p = subprocess.Popen(ssh_cmd + [command], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=DEVNULL)
+        out = p.communicate(input=data)[0]
+        return p.returncode, out
+
+    # The guest's shell may print something of its own first.
+    mark = "anyvm-" + binascii.hexlify(os.urandom(8)).decode("ascii")
+    for _ in range(3):
+        rc, current = run("echo {}; cat .ssh/config".format(mark))
+        _, found, current = current.partition(mark.encode("ascii") + b"\n")
+        rc = rc or int(not found)
+        if rc != 0 and run("test -f .ssh/config")[0] == 1:
+            rc, current = 0, b""  # no such file yet
+        if rc == 0:
+            # latin-1 maps every byte to itself, so the user's part is kept exactly.
+            merged = merge_guest_ssh_config(current.decode("latin-1"),
+                                            block.encode("utf-8").decode("latin-1"))
+            # Not in one command: when the connection breaks, cat only sees
+            # the end of its input, and a "&&" would go on.
+            if run("umask 077; cat - > .ssh/config.anyvm", merged.encode("latin-1"))[0] == 0:
+                # mv would replace a symlink.
+                install = {0: "cat .ssh/config.anyvm > .ssh/config && rm -f .ssh/config.anyvm",
+                           1: "mv -f .ssh/config.anyvm .ssh/config"}.get(
+                               run("test -h .ssh/config")[0])
+                if install and run(install)[0] == 0:
+                    return
+            break
+    log("Warning: could not update the guest's .ssh/config; the guest may not "
+        "be able to ssh to the host.")
+
+
+def _ssh_failed(rc):
+    """True when `rc` is ssh's own failure (255) or a signal, here (negative)
+    or in the guest (128 + n), not the status of a guest command that ran to
+    its end: the output may then be cut anywhere."""
+    return rc >= 128 or rc < 0
+
+
+def _tar_pull_ssh(ssh_cmd, vhost, vguest, os_name=None, excludes=None):
     """`ssh guest 'tar -cf - .'` -> extract on the host. With a host tar on
     PATH the two processes are piped directly."""
     remote = "cd '{0}' && {1}".format(
@@ -8175,8 +8482,9 @@ def _tar_pull_ssh(ssh_cmd, vhost, vguest, os_name=None):
         try:
             p_ssh = subprocess.Popen(ssh_cmd + [remote],
                                      stdout=subprocess.PIPE)
-            p_tar = subprocess.Popen([tar, "-xf", "-", "-C", vhost],
-                                     stdin=p_ssh.stdout)
+            p_tar = subprocess.Popen([tar, "-xf", "-"]
+                                     + _tar_exclude_args(tar, excludes)
+                                     + ["-C", vhost], stdin=p_ssh.stdout)
         except OSError as exc:
             log("Warning: could not start the tar pull pipeline: {}".format(exc))
             return False
@@ -8186,13 +8494,13 @@ def _tar_pull_ssh(ssh_cmd, vhost, vguest, os_name=None):
         if rc_ssh != 0 and rc_tar == 0:
             log("Warning: guest-side tar/ssh exited with rc={} during the "
                 "pull.".format(rc_ssh))
-        return rc_tar == 0
+        return rc_tar == 0 and not _ssh_failed(rc_ssh)
     try:
         p = subprocess.Popen(ssh_cmd + [remote], stdout=subprocess.PIPE)
     except OSError as exc:
         log("Warning: could not start ssh for the tar pull: {}".format(exc))
         return False
-    ok = _tar_extract_stream(p.stdout, vhost)
+    ok = _tar_extract_stream(p.stdout, vhost, excludes)
     try:
         p.stdout.close()
     except OSError:
@@ -8203,7 +8511,7 @@ def _tar_pull_ssh(ssh_cmd, vhost, vguest, os_name=None):
         # a non-zero guest tar rc past that point is advisory (e.g. an
         # unreadable file it warned about).
         log("Warning: guest-side tar exited with rc={} during the pull.".format(rc))
-    return ok
+    return ok and not _ssh_failed(rc)
 
 
 class _TelnetTarWriter(object):
@@ -8491,7 +8799,8 @@ def _tar_push_telnet(host_port, vhost, vguest, excludes=None, debug=False,
     return ok
 
 
-def _tar_pull_telnet(host_port, vhost, vguest, debug=False, os_name=None):
+def _tar_pull_telnet(host_port, vhost, vguest, debug=False, os_name=None,
+                     excludes=None):
     """Pull over the guest's telnetd: run `tar c` on the telnet session and
     extract the bytes that come back. Without BINARY mode the guest pty maps
     NL to CR-NL in output, which is not reversible -- the archive checksum
@@ -8558,7 +8867,7 @@ def _tar_pull_telnet(host_port, vhost, vguest, debug=False, os_name=None):
         sock.sendall(cmd.encode("utf-8") + b"\r\n")
         reader = _StreamTarReader(sock, telnet=True, binary=binary,
                                   skip_echo=skip_echo)
-        ok = _extract_from_reader(reader, vhost)
+        ok = _extract_from_reader(reader, vhost, excludes)
     except OSError as exc:
         log("Warning: tar pull over telnet failed: {}".format(exc))
     finally:
@@ -8621,7 +8930,7 @@ def _tar_push_tcp(host_port, vhost, vguest, excludes=None, os_name=None):
     return ok
 
 
-def _tar_pull_tcp(host_port, vhost, vguest):
+def _tar_pull_tcp(host_port, vhost, vguest, excludes=None):
     """Pull over a raw TCP shell: run `tar -cf - .` and extract the verbatim
     byte stream that follows the command's echo line."""
     try:
@@ -8635,7 +8944,7 @@ def _tar_pull_tcp(host_port, vhost, vguest):
         cmd = "cd '{0}' && tar -cf - .\n".format(vguest)
         sock.sendall(cmd.encode("utf-8"))
         reader = _StreamTarReader(sock, telnet=False)
-        ok = _extract_from_reader(reader, vhost)
+        ok = _extract_from_reader(reader, vhost, excludes)
     except OSError as exc:
         log("Warning: tar pull over TCP failed: {}".format(exc))
     finally:
@@ -8694,18 +9003,19 @@ def sync_tar(config, ssh_cmd, vhost, vguest, excludes=None):
               "your files, so the run was stopped here.".format(vhost, vguest))
 
 
-def sync_tar_pull(config, ssh_cmd, vhost, vguest):
+def sync_tar_pull(config, ssh_cmd, vhost, vguest, excludes=None):
     """--sync tar pull (guest -> host), same transport dispatch as the push."""
     transport = config.get('transport') or "ssh"
     log("Syncing back via tar ({} stream): {} -> {}".format(transport, vguest, vhost))
     if transport == "ssh":
         ok = _tar_pull_ssh(ssh_cmd, vhost, vguest,
-                           os_name=config.get('os'))
+                           os_name=config.get('os'), excludes=excludes)
     elif transport == "telnet":
         ok = _tar_pull_telnet(config['sshport'], vhost, vguest,
-                              config.get('debug'), os_name=config.get('os'))
+                              config.get('debug'), os_name=config.get('os'),
+                              excludes=excludes)
     else:
-        ok = _tar_pull_tcp(config['sshport'], vhost, vguest)
+        ok = _tar_pull_tcp(config['sshport'], vhost, vguest, excludes)
     if not ok:
         log("Warning: tar sync pull failed for {}.".format(vguest))
 
@@ -9536,7 +9846,9 @@ def _main(status_holder):
     # Manual argument parsing
     args = sys.argv[1:]
 
-    if len(args) == 0 or "--help" in args or "-h" in args:
+    # What follows "--" is the guest's command line, -h included.
+    own_args = args[:args.index("--")] if "--" in args else args
+    if len(args) == 0 or "--help" in own_args or "-h" in own_args:
         print_usage()
         sys.exit(0)
 
@@ -9962,7 +10274,8 @@ def _main(status_holder):
                     att_vguest, att_vhost))
                 if not _tar_pull_telnet(config['sshport'], att_vhost,
                                         att_vguest, debug=config['debug'],
-                                        os_name=config['os']):
+                                        os_name=config['os'],
+                                        excludes=config.get('sync_excludes')):
                     attach_all_ok = False
             sys.exit(0 if attach_all_ok else 1)
         if not ssh_passthrough:
@@ -10738,15 +11051,8 @@ def _main(status_holder):
                 log("Copying cached image: {} -> {}".format(cached_qcow2, qcow_name))
                 start_time = time.time()
                 try:
-                    shutil.copy2(cached_qcow2, qcow_name)
+                    copy_complete(cached_qcow2, qcow_name)
                 except OSError as e:
-                    # Drop the partial data-dir copy: a later run would take
-                    # the truncated qcow2 for a fully restored image (the
-                    # checks here are bare os.path.exists) and boot corrupt.
-                    try:
-                        os.remove(qcow_name)
-                    except OSError:
-                        pass
                     fatal("Copying cached image failed: {} -> {}: {} (is the "
                           "--data-dir volume large enough?)".format(cached_qcow2, qcow_name, e))
                 duration = time.time() - start_time
@@ -10754,17 +11060,16 @@ def _main(status_holder):
             else:
                 # Cache miss or no cache-dir: download and extract
                 if not os.path.exists(ova_file):
-                    if download_file(zst_link, ova_file, config['debug']):
-                        if not download_optional_parts(zst_link, ova_file, debug=config['debug']):
-                            # A partial multi-part image must not stay on
-                            # disk: the next run would skip the download and
-                            # extract it again.
-                            try:
-                                os.remove(ova_file)
-                            except OSError:
-                                pass
+                    # Under a partial name until every part is there: the
+                    # next run would skip the download of an ova_file that
+                    # exists and extract half an image.
+                    ova_part = partial_path(ova_file)
+                    if download_file(zst_link, ova_part, config['debug']):
+                        if not download_optional_parts(zst_link, ova_part, debug=config['debug']):
+                            remove_quietly(ova_part)
                             fatal("Image download incomplete (removed partial "
                                   "download; re-run to download again)")
+                        os.replace(ova_part, ova_file)
 
                 if not os.path.exists(ova_file):
                     fatal("Failed to download image: " + ova_file)
@@ -10784,6 +11089,9 @@ def _main(status_holder):
                     except:
                         return False
 
+                # A run killed during the extraction must not leave half an
+                # image under qcow_name: the next run would boot it.
+                qcow_part = partial_path(qcow_name)
                 if ova_file.endswith('.zst'):
                     if not cmd_exists('zstd'):
                         msg = "Error: 'zstd' command not found. This is required to extract the image.\n"
@@ -10792,15 +11100,12 @@ def _main(status_holder):
                         else:
                             msg += "Please install it via your package manager (e.g. apt install zstd, brew install zstd)\n"
                         fatal(msg)
-                    if subprocess.call(['zstd', '-d', ova_file, '-o', qcow_name]) != 0:
+                    if subprocess.call(['zstd', '-d', ova_file, '-o', qcow_part]) != 0:
                         # Remove the corrupt archive (and any partial output)
                         # so the next run re-downloads instead of failing on
                         # the same bad file forever.
-                        for stale in (ova_file, qcow_name):
-                            try:
-                                os.remove(stale)
-                            except OSError:
-                                pass
+                        for stale in (ova_file, qcow_part):
+                            remove_quietly(stale)
                         fatal("zstd extraction failed (removed corrupt download; re-run to download again)")
                 elif ova_file.endswith('.xz'):
                     if not cmd_exists('xz'):
@@ -10811,20 +11116,17 @@ def _main(status_holder):
                             msg += "Please install it via your package manager (e.g. apt install xz-utils, brew install xz)\n"
                         fatal(msg)
                     xz_failed = False
-                    with open(qcow_name, 'wb') as f:
+                    with open(qcow_part, 'wb') as f:
                         if subprocess.call(['xz', '-d', '-c', ova_file], stdout=f) != 0:
                             xz_failed = True
                     if xz_failed:
-                        for stale in (ova_file, qcow_name):
-                            try:
-                                os.remove(stale)
-                            except OSError:
-                                pass
+                        for stale in (ova_file, qcow_part):
+                            remove_quietly(stale)
                         fatal("xz extraction failed (removed corrupt download; re-run to download again)")
                 extract_duration = time.time() - extract_start_time
                 debuglog(config['debug'], "Extraction took {:.2f} seconds".format(extract_duration))
                 
-                if not os.path.exists(qcow_name):
+                if not os.path.exists(qcow_part):
                     fatal("Extraction failed")
                 
                 # Delete zst from data-dir
@@ -10839,10 +11141,11 @@ def _main(status_holder):
                     # failure here must be FATAL, not a silent fall-back to
                     # data-dir: the caller asked for a cache and would keep
                     # paying the full download+extract on every run without
-                    # noticing. Clean up the partial file first, though -- a
-                    # half-written qcow2 left behind would be picked up as a
-                    # valid cached image by the next run (the cache-hit check
-                    # is a bare os.path.exists) and boot corrupt.
+                    # noticing. The cached name appears only once the file is
+                    # complete: the cache-hit check is a bare os.path.exists,
+                    # so the next run would boot a half-written one. All this
+                    # happens before the image gets its own name, because a
+                    # second run may boot that one and write to it at once.
                     log("Caching extracted image: {}".format(cached_qcow2))
                     if config['snapshot']:
                         # Snapshot mode never writes the backing file, so the
@@ -10850,32 +11153,34 @@ def _main(status_holder):
                         # copy+delete. On a same-volume cache dir the rename
                         # is instant and needs no extra space; cross-volume,
                         # shutil.move degrades to copy+delete as before.
-                        debuglog(config['debug'], "Moving qcow2 to cache: {} -> {}".format(qcow_name, cached_qcow2))
+                        debuglog(config['debug'], "Moving qcow2 to cache: {} -> {}".format(qcow_part, cached_qcow2))
+                        cached_part = partial_path(cached_qcow2)
                         try:
-                            shutil.move(qcow_name, cached_qcow2)
+                            shutil.move(qcow_part, cached_part)
+                            publish_image(cached_part, cached_qcow2)
                             qcow_name = cached_qcow2
                         except OSError as e:
-                            try:
-                                os.remove(cached_qcow2)
-                            except OSError:
-                                pass
+                            remove_quietly(cached_part)
                             fatal("Caching image failed: {} -> {}: {} (is the "
                                   "--cache-dir volume large enough / not "
                                   "quota-limited?)".format(qcow_name, cached_qcow2, e))
                     else:
                         # Writable mode boots (and mutates) the data-dir
                         # image, so the cache needs its own pristine COPY.
-                        debuglog(config['debug'], "Copying qcow2 to cache: {} -> {}".format(qcow_name, cached_qcow2))
+                        debuglog(config['debug'], "Copying qcow2 to cache: {} -> {}".format(qcow_part, cached_qcow2))
                         try:
-                            shutil.copy2(qcow_name, cached_qcow2)
+                            if os.path.samefile(os.path.dirname(qcow_name), cache_output_dir):
+                                raise OSError("this is the --data-dir too")
+                            copy_complete(qcow_part, cached_qcow2)
                         except OSError as e:
-                            try:
-                                os.remove(cached_qcow2)
-                            except OSError:
-                                pass
                             fatal("Caching image failed: {} -> {}: {} (is the "
                                   "--cache-dir volume large enough / not "
                                   "quota-limited?)".format(qcow_name, cached_qcow2, e))
+                if qcow_name != cached_qcow2:
+                    try:
+                        publish_image(qcow_part, qcow_name)
+                    except OSError as e:
+                        fatal("Extraction failed: {}: {}".format(qcow_name, e))
 
         # Key files
         vm_name = "{}-{}".format(config['os'], config['release'])
@@ -10999,6 +11304,28 @@ def _main(status_holder):
         fatal("Could not download {} -- anyvm ssh's into the guest with that "
               "key, so without it every probe fails and the run ends in a "
               "misleading boot timeout.".format(os.path.basename(hostid_file)))
+
+    # The guest's own public key goes into the host's authorized_keys so the
+    # guest can ssh back -- which sshfs needs (the mount is the guest pulling
+    # from the host) and --accept-vm-ssh asks for outright. Missing it used to
+    # be swallowed by an os.path.exists guard, which silently produced a host
+    # that refuses the guest and an sshfs mount that fails much later for no
+    # visible reason. A download of it can be lost the same way host.id_rsa
+    # was (GitHub 504, anyvm run 33406383709), so say so here, before QEMU is
+    # started and would be left behind. Only fatal when the key is actually
+    # wanted: every other run has no use for it and must not start requiring
+    # the asset.
+    guest_logs_in = (not config['console']  # ssh is not set up then
+                     and (config.get('sync') == 'sshfs' or config.get('accept_vm_ssh')))
+    if (guest_logs_in and not config['dry_run']
+            and (not vmpub_file or not os.path.exists(vmpub_file))):
+        fatal("Could not download the guest's {}: {} needs it in "
+              "the host's authorized_keys so the guest can ssh "
+              "back.".format(
+                  os.path.basename(vmpub_file) if vmpub_file
+                  else "id_rsa.pub",
+                  "--sync sshfs" if config.get('sync') == 'sshfs'
+                  else "--accept-vm-ssh"))
 
     # openbsd/sparc64 cannot cold-boot on the OpenBIOS bundled with QEMU
     # (see OPENBIOS_SPARC64_ASSET above); fetch the patched blob published
@@ -11128,10 +11455,8 @@ def _main(status_holder):
     def publish_profile_asset(fill, dest):
         """Run fill(part) to produce dest's content in dest + ".part", and
         rename it into place only when fill reports success and the file is
-        not empty. download_file() writes its destination directly and can
-        leave a partial file behind when it gives up, and a copy can be cut
-        short; either would pass the os.path.exists() checks below as the
-        asset on every later run."""
+        not empty. An empty file, or a copy that was cut short, would pass
+        the os.path.exists() checks below as the asset on every later run."""
         part = dest + ".part"
         try:
             ok = bool(fill(part)) and os.path.isfile(part) and os.path.getsize(part) > 0
@@ -12426,11 +12751,19 @@ def _main(status_holder):
         config['firmware'] = fetch_firmware_url(config['firmware'], output_dir, vm_name,
                                                config['debug'], offline=config['dry_run'])
 
+    def firmware_vars_path(name):
+        """File of the UEFI variables. --snapshot starts from fresh ones each
+        time, in a file of its own, so that the variables normal runs have
+        saved survive it."""
+        if config['snapshot']:
+            name = removesuffix(name, ".fd") + "-snapshot.fd"
+        return os.path.join(output_dir, "{}-{}".format(vm_name, name))
+
     # Platform specific args
     firmware_paths = []
     if config['arch'] == "aarch64":
         efi_path = os.path.join(output_dir, vm_name + "-QEMU_EFI.fd")
-        vars_path = os.path.join(output_dir, vm_name + "-QEMU_EFI_VARS.fd")
+        vars_path = firmware_vars_path("QEMU_EFI_VARS.fd")
         firmware_paths.extend((efi_path, vars_path))
 
         # Locate the CODE firmware once (also used to find the VARS template).
@@ -12754,7 +13087,7 @@ def _main(status_holder):
             # UEFI boot. The RISC-V virt flash bank is a fixed 32MB; pad the
             # firmware images into that size (same scheme as aarch64).
             efi_path = os.path.join(output_dir, vm_name + "-RISCV_VIRT_CODE.fd")
-            vars_path = os.path.join(output_dir, vm_name + "-RISCV_VIRT_VARS.fd")
+            vars_path = firmware_vars_path("RISCV_VIRT_VARS.fd")
             firmware_paths.extend((efi_path, vars_path))
             if not config['dry_run'] and not os.path.exists(efi_path):
                 create_sized_file(efi_path, 32)
@@ -13400,7 +13733,7 @@ def _main(status_holder):
                       "or use --firmware <path>.")
             debuglog(config['debug'], "UEFI firmware CODE: {}".format(efi_src))
 
-            vars_path = os.path.join(output_dir, vm_name + "-OVMF_VARS.fd")
+            vars_path = firmware_vars_path("OVMF_VARS.fd")
             firmware_paths.extend((efi_src, vars_path))
             if not config['dry_run'] and config['snapshot'] and os.path.exists(vars_path):
                 try: os.remove(vars_path)
@@ -13774,7 +14107,6 @@ def _main(status_holder):
                  t.start()
             
             # Config SSH
-            os.chmod(os.path.expanduser("~"), 0o755)
             ssh_dir = os.path.join(os.path.expanduser("~"), ".ssh")
             if not os.path.exists(ssh_dir):
                 os.makedirs(ssh_dir)
@@ -13783,25 +14115,11 @@ def _main(status_holder):
                 else:
                     os.chmod(ssh_dir, 0o700)
             
-            # The guest's own public key goes into the host's authorized_keys
-            # so the guest can ssh back -- which sshfs needs (the mount is the
-            # guest pulling from the host) and --accept-vm-ssh asks for
-            # outright. Missing it used to be swallowed by the os.path.exists
-            # guard on this same line, which silently produced a host that
-            # refuses the guest and an sshfs mount that fails much later for
-            # no visible reason. A download of it can be lost the same way
-            # host.id_rsa was (GitHub 504, anyvm run 33406383709), so say so
-            # here. Only fatal when the key is actually wanted: every other
-            # run has no use for it and must not start requiring the asset.
-            if config.get('sync') == 'sshfs' or config.get('accept_vm_ssh'):
-                if not vmpub_file or not os.path.exists(vmpub_file):
-                    fatal("Could not download the guest's {}: {} needs it in "
-                          "the host's authorized_keys so the guest can ssh "
-                          "back.".format(
-                              os.path.basename(vmpub_file) if vmpub_file
-                              else "id_rsa.pub",
-                              "--sync sshfs" if config.get('sync') == 'sshfs'
-                              else "--accept-vm-ssh"))
+            if guest_logs_in:
+                # sshd ignores authorized_keys when others can write to the
+                # home directory (StrictModes); GitHub's arm64 runners come
+                # with such a home.
+                drop_foreign_write(os.path.expanduser("~"))
                 with open(vmpub_file, 'r') as f:
                     pub = f.read()
                 with open(os.path.join(ssh_dir, "authorized_keys"), 'a') as f:
@@ -13815,7 +14133,7 @@ def _main(status_holder):
             if hostid_file:
                 # Apply the VM key to all SSH hosts (requested behavior).
                 global_identity_block = "Host *\n  ConnectTimeout 60\n  ConnectionAttempts 3\n  ServerAliveInterval 30\n  ServerAliveCountMax 6\n  IdentityFile {}\n  IdentityFile ~/.ssh/id_rsa\n  IdentityFile ~/.ssh/id_ed25519\n  IdentityFile ~/.ssh/id_ecdsa\n\n".format(
-                    hostid_file,
+                    ssh_config_path(hostid_file),
                 )
 
             def build_ssh_host_config(host_aliases):
@@ -13874,9 +14192,11 @@ def _main(status_holder):
             
             with open(main_conf, 'r') as f:
                 content = f.read()
-                if "Include config.d" not in content:
-                    with open(main_conf, 'a') as fa:
-                        fa.write("\nInclude config.d/*.conf\n")
+            if not includes_vm_configs(content):
+                with open(main_conf, 'a') as fa:
+                    # "Host *" ends the last Host block of the user, which the
+                    # Include would otherwise belong to.
+                    fa.write("\nHost *\n  Include config.d/*.conf\n")
 
             # Wait for boot
             wait_msg = "Waiting for VM to boot (port {})...".format(config['sshport'])
@@ -14693,7 +15013,9 @@ def _main(status_holder):
             # Post-boot config: Setup reverse SSH config inside VM
             debuglog(config['debug'], "[trace] entering post-boot config block")
             current_user = getpass.getuser()
-            host_port_line = ""
+            # Always named: a Port for every host in the guest's own config
+            # would count for this one too.
+            host_port_line = "  Port 22\n"
             if not config['hostsshport']:
                 config['hostsshport'] = detect_host_ssh_port()
                 if config['hostsshport']:
@@ -14701,23 +15023,16 @@ def _main(status_holder):
             if config['hostsshport']:
                 host_port_line = "  Port {}\n".format(config['hostsshport'])
             debuglog(config['debug'], "[trace] sync={!r} accept_vm_ssh={} -> will inject VM .ssh/config: {}".format(
-                config.get('sync'), config.get('accept_vm_ssh'),
-                config.get('sync') == 'sshfs' or config.get('accept_vm_ssh')))
-            if config.get('sync') == 'sshfs' or config.get('accept_vm_ssh'):
-                vm_ssh_config = """
-StrictHostKeyChecking=no
+                config.get('sync'), config.get('accept_vm_ssh'), bool(guest_logs_in)))
+            if guest_logs_in:
+                vm_ssh_config = """StrictHostKeyChecking=no
 
 Host host
   HostName  192.168.122.2
 {host_port}  User {user}
   ServerAliveInterval 10
 """.format(host_port=host_port_line, user=current_user)
-
-                debuglog(config['debug'], "[trace] injecting VM .ssh/config via ssh ...")
-                p = subprocess.Popen(ssh_base_cmd + ["cat - > .ssh/config"], stdin=subprocess.PIPE)
-                p.communicate(input=vm_ssh_config.encode('utf-8'))
-                p.wait()
-                debuglog(config['debug'], "[trace] VM .ssh/config injection rc={}".format(p.returncode))
+                write_guest_ssh_config(ssh_base_cmd, vm_ssh_config)
             # Mount Shared Folders
             if supervisor:
                 supervisor._check_stop()
@@ -14947,7 +15262,8 @@ Host host
                             log("Warning: no 9P forward for the copy-back; "
                                 "files created in the guest stay there.")
                     else:
-                        sync_tar_pull(config, ssh_base_cmd, vhost, vguest)
+                        sync_tar_pull(config, ssh_base_cmd, vhost, vguest,
+                                      excludes=config.get('sync_excludes'))
             # Avoid noisy banner when running as PID 1 inside a container or if QEMU already exited
             if os.getpid() != 1:
                 if not config['detach']:
