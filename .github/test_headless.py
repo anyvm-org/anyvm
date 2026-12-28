@@ -1204,6 +1204,20 @@ class MainHeadlessTests(unittest.TestCase):
                             "--data-dir", str(data), "--ssh-port", "10022", *args)
         return home, key
 
+    def test_default_dns_waits_and_sets_no_server(self):
+        class AtSync(Exception):
+            pass
+
+        for name in ("omnios", "openindiana", "solaris", "tribblix", "alpine"):
+            with self.subTest(os=name), \
+                    mock.patch.object(AV, "run_guest_dns_script") as run, \
+                    mock.patch.object(AV, "sync_vm_time", side_effect=AtSync):
+                with self.assertRaises(AtSync):
+                    self.ssh_setup("--os", name, "--qcow2", str(self.image), "--sync-time",
+                                   answer=(0, False))
+                self.assertEqual([c[0][1] for c in run.call_args_list],
+                                 [] if name == "alpine" else [AV.SUNOS_DNS_WAIT])
+
     def test_guest_config_names_the_port_of_the_host(self):
         class Written(Exception):
             pass

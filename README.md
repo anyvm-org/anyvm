@@ -525,7 +525,7 @@ All examples below use `python3 anyvm.py ...`. You can also run `python3 anyvm.p
   - anyvm puts them into the DHCP replies that the guest gets while it boots. After a reboot inside the guest the default applies again.
   - Set inside the guest once it is up instead: LiberNT, OPNsense, OpenIndiana 202510, Redox (first server only), and the images before NetBSD 2.3.3, OmniOS 2.1.5 and Tribblix 2.0.9 (builder versions).
   - Conflicts with `--console`, `--attach` and `--mon off`.
-  - Default: the host's DNS, through QEMU; `1.1.1.1` and `8.8.8.8` for the Solaris family.
+  - Default: the host's DNS, through QEMU. The OpenIndiana 202510 image has `1.1.1.1` and `8.8.8.8` instead.
 
 ### Shared folders (-v) and sync mode (--sync)
 

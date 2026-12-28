@@ -188,9 +188,14 @@ jobs:
         exit 1
 
     # On macOS and Windows only the scp leg uses --dns-server: the other legs
-    # are what tests the default DNS servers.
+    # are what tests the default DNS servers. On Linux that is the tar leg of the
+    # illumos and Solaris guests.
     - name: Start the test DNS server
-      if: runner.os == 'Linux' || inputs.sync == 'scp'
+      if: >-
+        ${{ inputs.sync == 'scp'
+            || (runner.os == 'Linux'
+                && !(inputs.sync == 'tar'
+                     && contains('omnios openindiana solaris tribblix', inputs.os))) }}
       shell: bash
       run: |
         dns=192.168.122.2
@@ -246,6 +251,28 @@ jobs:
         sleep 10
         ssh 10022 "getent hosts anyvm-dns.test || ping -c 1 anyvm-dns.test" 2>&1 | tee /tmp/dns.out || true
         grep -F 203.0.113.53 /tmp/dns.out || { cat /tmp/fake_dns.log; exit 1; }
+
+    # Names without an IPv6 address: a resolver that waits for a reply it never
+    # gets needs 15 s for each. The OpenIndiana 202510 image has its own servers.
+    - name: Default DNS servers
+      if: ${{ env.DNS_ARGS == '' && contains('omnios openindiana solaris tribblix', inputs.os) }}
+      timeout-minutes: 5
+      shell: bash
+      run: |
+        ssh 10022 sh <<'EOF'
+        cat /etc/resolv.conf
+        servers=$(awk '$1 == "nameserver" {print $2}' /etc/resolv.conf)
+        [ "${{ inputs.release }}" = 202510 ] || [ "$servers" = 192.168.122.3 ] || exit 1
+        rc=0
+        for n in github.com codeload.github.com pkg.oracle.com; do
+          s=$SECONDS
+          getent ipnodes $n || rc=1
+          t=$((SECONDS - s))
+          echo "$n: $t s"
+          [ $t -lt 10 ] || rc=1
+        done
+        exit $rc
+        EOF
 
     # A non-root guest account must be able to write the share too: CI
     # builds often run as an unprivileged user (`useradd test; su test -c

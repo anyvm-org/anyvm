@@ -147,8 +147,8 @@ DEFAULT_BUILDER_VERSIONS = {
     "omnios": "2.1.6",
     "haiku": "2.0.3",
     "midnightbsd": "2.1.1",
-    "tribblix": "2.1.0",
-    "openindiana": "2.1.6",
+    "tribblix": "2.1.1",
+    "openindiana": "2.1.7",
     "ubuntu": "2.0.9",
     "openeuler": "2.0.6",
     "alpine": "2.0.3",
@@ -2932,8 +2932,7 @@ Options:
                          (conflicts with --console and --vnc console).
   --enable-ipv6          Enable IPv6 in QEMU user networking (slirp). (Default: disabled)
   --dns-server <ip>      DNS server (IPv4) the guest uses. Repeatable. Given to the
-                         guest over DHCP while it boots. Default: the host's DNS;
-                         1.1.1.1 and 8.8.8.8 for the Solaris family.
+                         guest over DHCP while it boots. Default: the host's DNS.
   -p <mapping>           Custom port mapping. Can be used multiple times.
                          Formats: host:guest, tcp:host:guest, udp:host:guest.
                          Example: -p 8080:80 -p udp:3000:3000
@@ -14932,18 +14931,11 @@ def _main(status_holder):
             qemu_elapsed = time.time() - qemu_start_time
             debuglog(config['debug'], "VM Ready! Boot took {:.2f} seconds. Connect with: ssh {}".format(qemu_elapsed, vm_name))
             
-            # illumos DNS readiness + public resolver. Two issues this guards
-            # against, both seen intermittently as E_COULDNT_RESOLVE_HOST (pkg)
-            # and "name or service not known" (NTP):
-            #   1) The SSH port opens several seconds before
-            #      svc:/network/dns/client:default is online (observed ~7s gap).
-            #      Any name lookup in that window fails. So wait for the service
-            #      AND for a real lookup to succeed before continuing -- both
-            #      sync_vm_time() below and the caller's package install need DNS.
-            #   2) The DHCP-supplied resolver is slirp's built-in proxy (x.x.x.3),
-            #      which drops empty AAAA (NODATA) replies for IPv4-only hosts and
-            #      hangs getaddrinfo ~15s. So point resolv.conf at public DNS.
-            # resolv.conf is re-asserted every iteration in case nwam rewrites it.
+            # illumos DNS readiness. The SSH port opens several seconds before
+            # svc:/network/dns/client:default is online (observed ~7s gap), any
+            # name lookup in that window fails, seen intermittently as
+            # E_COULDNT_RESOLVE_HOST (pkg) and "name or service not known" (NTP).
+            # Both sync_vm_time() below and the caller's package install need DNS.
             if dns_filter:
                 if config['os'] in ('omnios', 'openindiana', 'solaris', 'tribblix'):
                     run_guest_dns_script(ssh_base_cmd, SUNOS_DNS_WAIT)
@@ -14955,23 +14947,7 @@ def _main(status_holder):
             elif config['dns_servers']:
                 set_guest_dns(config, ssh_base_cmd)
             elif config['os'] in ('omnios', 'openindiana', 'solaris', 'tribblix'):
-                debuglog(config['debug'], "[trace] waiting for dns/client and setting resolv.conf on {} ...".format(config['os']))
-                dns_setup = (
-                    'i=0; '
-                    'while [ $i -lt 60 ]; do '
-                    'st=$(svcs -H -o state svc:/network/dns/client:default 2>/dev/null); '
-                    'echo "nameserver 1.1.1.1" > /etc/resolv.conf; '
-                    'echo "nameserver 8.8.8.8" >> /etc/resolv.conf; '
-                    'if [ "$st" = online ] && getent hosts pool.ntp.org >/dev/null 2>&1; then '
-                    'echo "anyvm: dns ready after ${i}s"; break; '
-                    'fi; '
-                    'i=$((i+1)); sleep 1; '
-                    'done\n'
-                )
-                p = subprocess.Popen(ssh_base_cmd + ["sh"], stdin=subprocess.PIPE)
-                p.communicate(input=dns_setup.encode('utf-8'))
-                p.wait()
-                debuglog(config['debug'], "[trace] illumos dns setup rc={}".format(p.returncode))
+                run_guest_dns_script(ssh_base_cmd, SUNOS_DNS_WAIT)
 
             # Sync VM time with host if requested
             should_sync = config['synctime']
