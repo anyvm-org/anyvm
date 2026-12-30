@@ -477,6 +477,17 @@ class UnixMonitorTests(unittest.TestCase):
     def test_returns_empty_reply_at_idle_timeout(self):
         self.assertEqual(self.exchange(b"", keep_open=True, timeout=0.05), "")
 
+    def test_returns_when_the_prompt_is_back(self):
+        start = AV.time.monotonic()
+        reply = self.exchange(b"QEMU\r\n(qemu) info status\r\nrunning\r\n(qemu) ", keep_open=True)
+        self.assertEqual(reply, "QEMU\n(qemu) info status\nrunning\n(qemu) ")
+        self.assertLess(AV.time.monotonic() - start, 1)
+
+    def test_no_other_prompt_ends_the_reply(self):
+        start = AV.time.monotonic()
+        self.exchange(b"QEMU\r\n(qemu) info block\r\nfile: a (qemu) b\r\n", keep_open=True, timeout=0.3)
+        self.assertGreater(AV.time.monotonic() - start, 0.25)
+
     def test_connection_refusal_returns_none(self):
         with tempfile.TemporaryDirectory(prefix="av-", dir="/tmp") as directory, \
                 socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
@@ -537,7 +548,8 @@ class MainHeadlessTests(unittest.TestCase):
         def access(path, mode):
             return self.kvm_writable if path == "/dev/kvm" else original_access(path, mode)
 
-        self.stack.enter_context(mock.patch.dict(os.environ, {"GOOGLE_CLOUD_SHELL": "false"}))
+        self.stack.enter_context(mock.patch.dict(os.environ, {
+            "GOOGLE_CLOUD_SHELL": "false", "HOME": str(self.root), "USERPROFILE": str(self.root)}))
         self.patch(AV, "IS_WINDOWS", False)
         self.patch(AV.platform, "system", mock.Mock(return_value="Linux"))
         self.patch(AV.platform, "machine", mock.Mock(return_value="x86_64"))
@@ -553,6 +565,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.private_ips = self.patch(AV, "get_private_ips", mock.Mock(return_value=["192.168.1.25"]))
         self.patch(AV, "is_port_available", mock.Mock(return_value=True))
         self.patch(AV, "qemu_has_accel", mock.Mock(return_value=True))
+        self.port_reacts = self.patch(AV, "forwarded_port_reacts", mock.Mock(return_value=True))
         self.patch(AV, "qemu_version", mock.Mock(return_value=(11, 0)))
         self.patch(AV, "host_is_amd_hyperv_guest", mock.Mock(return_value=False))
         self.patch(AV, "check_qemu_audio_backend", mock.Mock(return_value=False))
@@ -1719,6 +1732,67 @@ class MainHeadlessTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("QEMU exited immediately", stderr)
         self.assertEqual(self.read_status()["state"], "failed")
+
+    def test_ssh_waits_for_a_port_that_reacts(self):
+        class LoggedIn(Exception):
+            pass
+
+        events = []
+        clock = self.patch(AV.time, "time", mock.Mock(return_value=1000.0))
+        AV.time.sleep.side_effect = events.append
+        first = mock.Mock(pid=321)
+        first.poll.side_effect = lambda: 0 if first.terminate.called else None
+        boots = [first, mock.Mock(pid=322, **{"poll.return_value": None})]
+        reacts = [False, False, True] * 2
+        logins = ["hangs", "fails", "fails, too late"] * 2
+
+        def launch(*_, **__):
+            events.append("boot")
+            return boots.pop(0)
+
+        def react(port, timeout):
+            self.assertEqual((port, timeout), (10022, 10))
+            events.append(reacts.pop(0))
+            clock.return_value += 10
+            return events[-1]
+
+        def login(cmd, timeout_seconds, **_):
+            self.assertEqual((cmd[0], cmd[-1], timeout_seconds), ("ssh", "exit", 15))
+            events.append("ssh " + logins.pop(0))
+            if not logins:
+                raise LoggedIn()
+            if events[-1] == "ssh hangs":
+                return None, True
+            if events[-1] == "ssh fails, too late":
+                clock.return_value += 600
+            return 255, False
+
+        self.launch.side_effect = launch
+        self.port_reacts.side_effect = react
+        with mock.patch.object(AV, "call_with_timeout", side_effect=login), \
+                mock.patch.object(AV, "_dump_boot_debug_snapshot"), \
+                mock.patch.object(AV, "get_vm_ip_from_monitor",
+                                  side_effect=lambda _: events.append("address?")), \
+                mock.patch.object(AV, "probe_guest_by_ip_sweep", return_value=None), \
+                self.assertRaises(LoggedIn):
+            self.invoke("--qcow2", str(self.image), "--vnc", "off", "--boot-timeout-sec", "600")
+        # The numbers are pauses: none after a silent port or a hanging ssh.
+        # Once the port has reacted ssh goes on alone, also after it hung.
+        waited = [False, False, "address?", True, "ssh hangs", "address?", "ssh fails"]
+        gave_up = [1, "ssh fails, too late", "address?", 1, "address?", 1.5]
+        self.assertEqual(events, ["boot", 1] + waited + gave_up +
+                         ["boot", 1] + waited + [2, "ssh fails, too late"])
+
+    def test_port_gets_no_longer_than_ssh_would_wait(self):
+        class Asked(Exception):
+            pass
+
+        self.kvm_exists = self.kvm_writable = True
+        self.launch.side_effect = [mock.Mock(pid=321, **{"poll.return_value": None})]
+        self.port_reacts.side_effect = Asked
+        with self.assertRaises(Asked):
+            self.invoke("--qcow2", str(self.image), "--vnc", "off")
+        self.port_reacts.assert_called_once_with(10022, 5)
 
     def test_console_marks_running_before_waiting(self):
         child = mock.Mock(pid=321, returncode=0)

@@ -4106,6 +4106,29 @@ def call_with_timeout(cmd, timeout_seconds, **popen_kwargs):
         pass
     return None, True
 
+def forwarded_port_reacts(host_port, timeout_sec):
+    """False when the guest's forwarded port stays silent for timeout_sec, so
+    that an ssh probe would only hang. True as soon as a connection to it is
+    answered, closed or refused.
+
+    QEMU accepts connections to that port from the start. One it takes before
+    the guest has a network stays silent, even after sshd is up: slirp does
+    not repeat its SYN in time. So this opens a new connection every fifth of
+    timeout_sec, and keeps the older ones for a guest that is only slow."""
+    pace = timeout_sec / 5.0
+    waiting = []
+    try:
+        for _ in range(5):
+            waiting.append(socket.create_connection(("127.0.0.1", host_port), pace))
+            if select.select(waiting, [], [], pace)[0]:
+                return True
+        return False
+    except (OSError, ValueError):  # ValueError: too many open files for select()
+        return True
+    finally:
+        for sock in waiting:
+            sock.close()
+
 # Slirp / DHCP defaults baked into the netdev_args string below.
 # Keep these in sync if you ever change net=/dhcpstart= in the netdev string.
 SLIRP_NETWORK_PREFIX = "192.168.122."
@@ -4162,7 +4185,8 @@ def _qmon_send(monitor_port, command, timeout=2.0, total_timeout=None):
         else:
             s.settimeout(timeout)
         s.sendall((command + "\n").encode('utf-8'))
-        # Read whatever the monitor emits until a brief idle period (timeout).
+        # Read whatever the monitor emits until its next prompt or a brief idle
+        # period (timeout).
         while True:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -4176,6 +4200,9 @@ def _qmon_send(monitor_port, command, timeout=2.0, total_timeout=None):
             if not data:
                 break
             chunks.append(data)
+            # The first prompt comes with the banner, the second after the reply.
+            if b''.join(chunks).count(b"\n(qemu) ") > 1:
+                break
     finally:
         try:
             s.shutdown(socket.SHUT_RDWR)
@@ -14434,6 +14461,8 @@ def _main(status_holder):
             # so we don't SIGTERM a live handshake and make a ready VM look dead.
             if accel == "tcg":
                 probe_timeout_sec = max(probe_timeout_sec, 15)
+            # ssh itself waits no longer for an answer (ConnectTimeout).
+            react_timeout_sec = min(probe_timeout_sec, 10)
             boot_start_time = time.time()
 
             # Fallback for stale-DHCP-lease scenarios: if the VM ends up with an IP
@@ -14443,6 +14472,7 @@ def _main(status_holder):
             hostfwd_guard_last_check = 0.0
             last_boot_progress_log = -1.0
             last_probe_result = "(none yet)"
+            port_silent = True
 
             debuglog(config['debug'], "Boot wait begin: QEMU PID={}, timeout={}s, probe_timeout={}s, qmon={}, ssh_port={}".format(
                 proc.pid, boot_timeout_seconds, probe_timeout_sec, config.get('qmon') or '<unset>', config['sshport']))
@@ -14556,12 +14586,16 @@ def _main(status_holder):
                         break
                     last_probe_result = "telnet not ready"
                 else:
-                    ret, timed_out = call_with_timeout(
-                        ssh_base_cmd + ["exit"],
-                        timeout_seconds=probe_timeout_sec,
-                        stdout=DEVNULL,
-                        stderr=DEVNULL
-                    )
+                    if port_silent:
+                        port_silent = not forwarded_port_reacts(config['sshport'], react_timeout_sec)
+                    ret, timed_out = None, port_silent
+                    if not port_silent:
+                        ret, timed_out = call_with_timeout(
+                            ssh_base_cmd + ["exit"],
+                            timeout_seconds=probe_timeout_sec,
+                            stdout=DEVNULL,
+                            stderr=DEVNULL
+                        )
                     last_probe_result = "rc={} timed_out={}".format(ret, timed_out)
                     if ret == 0:
                         success = True
@@ -14824,6 +14858,7 @@ def _main(status_holder):
                 hostfwd_guard_last_check = 0.0
                 last_boot_progress_log = -1.0
                 last_probe_result = "(none yet)"
+                port_silent = True
 
                 debuglog(config['debug'], "Boot wait begin (retry): QEMU PID={}, timeout={}s, probe_timeout={}s, qmon={}, ssh_port={}".format(
                     proc.pid, retry_boot_timeout_seconds, probe_timeout_sec, config.get('qmon') or '<unset>', config['sshport']))
@@ -14860,12 +14895,16 @@ def _main(status_holder):
                             break
                         last_probe_result = "telnet not ready"
                     else:
-                        ret, timed_out = call_with_timeout(
-                            ssh_base_cmd + ["exit"],
-                            timeout_seconds=probe_timeout_sec,
-                            stdout=DEVNULL,
-                            stderr=DEVNULL
-                        )
+                        if port_silent:
+                            port_silent = not forwarded_port_reacts(config['sshport'], react_timeout_sec)
+                        ret, timed_out = None, port_silent
+                        if not port_silent:
+                            ret, timed_out = call_with_timeout(
+                                ssh_base_cmd + ["exit"],
+                                timeout_seconds=probe_timeout_sec,
+                                stdout=DEVNULL,
+                                stderr=DEVNULL
+                            )
                         last_probe_result = "rc={} timed_out={}".format(ret, timed_out)
                         if ret == 0:
                             success = True
