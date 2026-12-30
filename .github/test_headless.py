@@ -565,7 +565,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.private_ips = self.patch(AV, "get_private_ips", mock.Mock(return_value=["192.168.1.25"]))
         self.patch(AV, "is_port_available", mock.Mock(return_value=True))
         self.patch(AV, "qemu_has_accel", mock.Mock(return_value=True))
-        self.port_reacts = self.patch(AV, "forwarded_port_reacts", mock.Mock(return_value=True))
+        self.port_rounds = self.patch(AV, "silent_port_rounds", mock.Mock(side_effect=lambda _: iter(())))
         self.patch(AV, "qemu_version", mock.Mock(return_value=(11, 0)))
         self.patch(AV, "host_is_amd_hyperv_guest", mock.Mock(return_value=False))
         self.patch(AV, "check_qemu_audio_backend", mock.Mock(return_value=False))
@@ -1743,21 +1743,23 @@ class MainHeadlessTests(unittest.TestCase):
         first = mock.Mock(pid=321)
         first.poll.side_effect = lambda: 0 if first.terminate.called else None
         boots = [first, mock.Mock(pid=322, **{"poll.return_value": None})]
-        reacts = [False, False, True] * 2
         logins = ["hangs", "fails", "fails, too late"] * 2
 
         def launch(*_, **__):
             events.append("boot")
             return boots.pop(0)
 
-        def react(port, timeout):
-            self.assertEqual((port, timeout), (10022, 10))
-            events.append(reacts.pop(0))
+        def silent_rounds(port):
+            self.assertEqual(port, 10022)
+            for _ in range(2):
+                events.append("silent")
+                clock.return_value += 10
+                yield True
+            events.append("reacts")
             clock.return_value += 10
-            return events[-1]
 
         def login(cmd, timeout_seconds, **_):
-            self.assertEqual((cmd[0], cmd[-1], timeout_seconds), ("ssh", "exit", 15))
+            self.assertEqual((cmd[0], cmd[-1], timeout_seconds), ("ssh", "exit", 5))
             events.append("ssh " + logins.pop(0))
             if not logins:
                 raise LoggedIn()
@@ -1768,7 +1770,8 @@ class MainHeadlessTests(unittest.TestCase):
             return 255, False
 
         self.launch.side_effect = launch
-        self.port_reacts.side_effect = react
+        self.port_rounds.side_effect = silent_rounds
+        self.kvm_exists = self.kvm_writable = True
         with mock.patch.object(AV, "call_with_timeout", side_effect=login), \
                 mock.patch.object(AV, "_dump_boot_debug_snapshot"), \
                 mock.patch.object(AV, "get_vm_ip_from_monitor",
@@ -1778,21 +1781,65 @@ class MainHeadlessTests(unittest.TestCase):
             self.invoke("--qcow2", str(self.image), "--vnc", "off", "--boot-timeout-sec", "600")
         # The numbers are pauses: none after a silent port or a hanging ssh.
         # Once the port has reacted ssh goes on alone, also after it hung.
-        waited = [False, False, "address?", True, "ssh hangs", "address?", "ssh fails"]
+        waited = ["silent", "silent", "address?", "reacts", "ssh hangs", "address?", "ssh fails"]
         gave_up = [1, "ssh fails, too late", "address?", 1, "address?", 1.5]
         self.assertEqual(events, ["boot", 1] + waited + gave_up +
                          ["boot", 1] + waited + [2, "ssh fails, too late"])
 
-    def test_port_gets_no_longer_than_ssh_would_wait(self):
-        class Asked(Exception):
+    def boot_twice(self, login, address=lambda _: None):
+        """The first boot times out at its first ssh, the second ends there."""
+        class LoggedIn(Exception):
             pass
 
+        clock = self.patch(AV.time, "time", mock.Mock(return_value=1000.0))
+        first = mock.Mock(pid=321)
+        first.poll.side_effect = lambda: 0 if first.terminate.called else None
+        self.launch.side_effect = [first, mock.Mock(pid=322, **{"poll.return_value": None})]
+
+        def call_with_timeout(cmd, timeout_seconds, **_):
+            self.assertEqual((cmd[0], cmd[-1]), ("ssh", "exit"))
+            login(timeout_seconds)
+            if self.launch.call_count == 2:
+                raise LoggedIn()
+            clock.return_value += 600
+            return 255, False
+
+        with mock.patch.object(AV, "call_with_timeout", side_effect=call_with_timeout), \
+                mock.patch.object(AV, "_dump_boot_debug_snapshot"), \
+                mock.patch.object(AV, "get_vm_ip_from_monitor", side_effect=address), \
+                mock.patch.object(AV, "get_vm_ip_from_serial", return_value=None), \
+                mock.patch.object(AV, "probe_guest_by_ip_sweep", return_value=None), \
+                self.assertRaises(LoggedIn):
+            self.invoke("--qcow2", str(self.image), "--vnc", "off", "--boot-timeout-sec", "600")
+
+    def test_moved_guest_gets_ssh_at_once(self):
+        # The connections of silent_port_rounds() still wait at the old address.
+        events = []
+
+        def silent_rounds(_):
+            for _ in range(5):
+                events.append("silent")
+                AV.time.time.return_value += 10
+                yield True
+
+        def address(_):
+            return "192.168.122.20" if events[-1] == "silent" else None
+
+        def rewrite(*_, **__):
+            events.append("rewritten")
+            return True
+
         self.kvm_exists = self.kvm_writable = True
-        self.launch.side_effect = [mock.Mock(pid=321, **{"poll.return_value": None})]
-        self.port_reacts.side_effect = Asked
-        with self.assertRaises(Asked):
-            self.invoke("--qcow2", str(self.image), "--vnc", "off")
-        self.port_reacts.assert_called_once_with(10022, 5)
+        self.port_rounds.side_effect = silent_rounds
+        with mock.patch.object(AV, "rewrite_hostfwd_target", side_effect=rewrite):
+            self.boot_twice(lambda _: events.append("ssh"), address)
+        self.assertEqual(events, ["silent", "silent", "rewritten", "ssh"] * 2)
+
+    def test_emulated_guest_gets_ssh_only(self):
+        timeouts = []
+        self.boot_twice(timeouts.append)
+        self.assertEqual(timeouts, [15, 15])
+        self.port_rounds.assert_not_called()
 
     def test_console_marks_running_before_waiting(self):
         child = mock.Mock(pid=321, returncode=0)

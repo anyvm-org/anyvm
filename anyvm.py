@@ -4106,25 +4106,30 @@ def call_with_timeout(cmd, timeout_seconds, **popen_kwargs):
         pass
     return None, True
 
-def forwarded_port_reacts(host_port, timeout_sec):
-    """False when the guest's forwarded port stays silent for timeout_sec, so
-    that an ssh probe would only hang. True as soon as a connection to it is
-    answered, closed or refused.
+def silent_port_rounds(host_port, pace=3):
+    """Yields True every pace seconds as long as the guest's forwarded port is
+    silent, when an ssh probe would only hang. Ends as soon as a connection to
+    it is answered, closed or refused.
 
-    QEMU accepts connections to that port from the start. One it takes before
-    the guest has a network stays silent, even after sshd is up: slirp does
-    not repeat its SYN in time. So this opens a new connection every fifth of
-    timeout_sec, and keeps the older ones for a guest that is only slow."""
-    pace = timeout_sec / 5.0
+    QEMU accepts connections to that port from the start and offers them to the
+    guest at once, 6 s later and then every 12 s, also when they are closed
+    here by then. So two of them, 3 s apart, reach the guest every 3 s for the
+    next 12 s. More would do harm: OpenSSH locks a client out after 15
+    connections without a login (PerSourcePenalties)."""
     waiting = []
     try:
-        for _ in range(5):
-            waiting.append(socket.create_connection(("127.0.0.1", host_port), pace))
-            if select.select(waiting, [], [], pace)[0]:
-                return True
-        return False
+        while True:
+            for connects in (True, True, False, False):
+                if connects:
+                    waiting.append(socket.create_connection(("127.0.0.1", host_port), pace))
+                    for sock in waiting[:-2]:
+                        sock.close()
+                    waiting = waiting[-2:]
+                if select.select(waiting, [], [], pace)[0]:
+                    return
+                yield True
     except (OSError, ValueError):  # ValueError: too many open files for select()
-        return True
+        return
     finally:
         for sock in waiting:
             sock.close()
@@ -14461,8 +14466,6 @@ def _main(status_holder):
             # so we don't SIGTERM a live handshake and make a ready VM look dead.
             if accel == "tcg":
                 probe_timeout_sec = max(probe_timeout_sec, 15)
-            # ssh itself waits no longer for an answer (ConnectTimeout).
-            react_timeout_sec = min(probe_timeout_sec, 10)
             boot_start_time = time.time()
 
             # Fallback for stale-DHCP-lease scenarios: if the VM ends up with an IP
@@ -14472,7 +14475,8 @@ def _main(status_holder):
             hostfwd_guard_last_check = 0.0
             last_boot_progress_log = -1.0
             last_probe_result = "(none yet)"
-            port_silent = True
+            # An emulated guest is too slow to gain from it.
+            silent_port = silent_port_rounds(config['sshport']) if accel != "tcg" else iter(())
 
             debuglog(config['debug'], "Boot wait begin: QEMU PID={}, timeout={}s, probe_timeout={}s, qmon={}, ssh_port={}".format(
                 proc.pid, boot_timeout_seconds, probe_timeout_sec, config.get('qmon') or '<unset>', config['sshport']))
@@ -14586,10 +14590,8 @@ def _main(status_holder):
                         break
                     last_probe_result = "telnet not ready"
                 else:
-                    if port_silent:
-                        port_silent = not forwarded_port_reacts(config['sshport'], react_timeout_sec)
-                    ret, timed_out = None, port_silent
-                    if not port_silent:
+                    ret, timed_out = None, next(silent_port, False)
+                    if not timed_out:
                         ret, timed_out = call_with_timeout(
                             ssh_base_cmd + ["exit"],
                             timeout_seconds=probe_timeout_sec,
@@ -14620,6 +14622,7 @@ def _main(status_holder):
                             if rewrite_hostfwd_target(config['qmon'], hostfwd_specs, actual_ip, debug=config['debug']):
                                 log("Hostfwd rewritten to target {}.".format(actual_ip))
                                 hostfwd_guard_done = True
+                                silent_port = iter(())
 
                 if timed_out:
                     continue
@@ -14858,7 +14861,8 @@ def _main(status_holder):
                 hostfwd_guard_last_check = 0.0
                 last_boot_progress_log = -1.0
                 last_probe_result = "(none yet)"
-                port_silent = True
+                # An emulated guest is too slow to gain from it.
+                silent_port = silent_port_rounds(config['sshport']) if accel != "tcg" else iter(())
 
                 debuglog(config['debug'], "Boot wait begin (retry): QEMU PID={}, timeout={}s, probe_timeout={}s, qmon={}, ssh_port={}".format(
                     proc.pid, retry_boot_timeout_seconds, probe_timeout_sec, config.get('qmon') or '<unset>', config['sshport']))
@@ -14895,10 +14899,8 @@ def _main(status_holder):
                             break
                         last_probe_result = "telnet not ready"
                     else:
-                        if port_silent:
-                            port_silent = not forwarded_port_reacts(config['sshport'], react_timeout_sec)
-                        ret, timed_out = None, port_silent
-                        if not port_silent:
+                        ret, timed_out = None, next(silent_port, False)
+                        if not timed_out:
                             ret, timed_out = call_with_timeout(
                                 ssh_base_cmd + ["exit"],
                                 timeout_seconds=probe_timeout_sec,
@@ -14923,6 +14925,7 @@ def _main(status_holder):
                                 if rewrite_hostfwd_target(config['qmon'], hostfwd_specs, actual_ip, debug=config['debug']):
                                     log("Hostfwd rewritten to target {}.".format(actual_ip))
                                     hostfwd_guard_done = True
+                                    silent_port = iter(())
 
                     if timed_out:
                         continue
