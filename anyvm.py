@@ -14160,10 +14160,11 @@ def _main(status_holder):
             if not os.path.exists(conf_path):
                 os.makedirs(conf_path)
 
-            global_identity_block = ""
+            vm_key_options = ""
             if hostid_file:
-                # Apply the VM key to all SSH hosts (requested behavior).
-                global_identity_block = "Host *\n  ConnectTimeout 60\n  ConnectionAttempts 3\n  ServerAliveInterval 30\n  ServerAliveCountMax 6\n  IdentityFile {}\n  IdentityFile ~/.ssh/id_rsa\n  IdentityFile ~/.ssh/id_ed25519\n  IdentityFile ~/.ssh/id_ecdsa\n\n".format(
+                # IdentitiesOnly: the keys of an ssh agent would go first, and
+                # sshd refuses the login after too many of them.
+                vm_key_options = "  IdentityFile {}\n  IdentitiesOnly yes\n".format(
                     ssh_config_path(hostid_file),
                 )
 
@@ -14175,7 +14176,7 @@ def _main(status_holder):
                     vm_user,
                     config['sshport'],
                 )
-                return "\n" + global_identity_block + host_block
+                return "\n" + host_block + vm_key_options
 
             # Primary alias (vm_name)
             ssh_config_content = build_ssh_host_config([vm_name])

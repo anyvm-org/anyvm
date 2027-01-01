@@ -1262,9 +1262,16 @@ class MainHeadlessTests(unittest.TestCase):
     def test_ssh_files_written_for_the_vm(self):
         home, key = self.ssh_setup()
         ssh_dir = home / ".ssh"
-        expected = "  IdentityFile {}\n".format(AV.ssh_config_path(str(key)))
-        for name in ("alpine-3.24.conf", "10022.conf"):
-            self.assertIn(expected, (ssh_dir / "config.d" / name).read_text())
+        key_options = "  IdentityFile {}\n  IdentitiesOnly yes\n".format(
+            AV.ssh_config_path(str(key)))
+        for alias in ("alpine-3.24", "10022"):
+            vm_config = (ssh_dir / "config.d" / (alias + ".conf")).read_text()
+            self.assertIn(key_options, vm_config)
+            self.assertEqual(vm_config.count("IdentityFile"), 1)
+            # Nothing in it may count for the user's other hosts.
+            host_lines = [line for line in vm_config.splitlines() if line.startswith("Host ")]
+            self.assertEqual(host_lines, ["Host " + alias])
+            self.assertTrue(vm_config.startswith("\nHost "))
         include = "\nHost *\n  Include config.d/*.conf\n"
         self.assertEqual((ssh_dir / "config").read_text(), include)
 

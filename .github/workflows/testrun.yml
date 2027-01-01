@@ -239,7 +239,9 @@ jobs:
         ssh -v testname "ls ${{ inputs.vmpath || '/mnt/host' }}; exit" | grep justcheck.txt;
         echo "===============test 4"
         ${{ inputs.sleep }}
-        ssh -v -p 20022 -o StrictHostKeyChecking=accept-new ${{ inputs.user || 'root' }}@localhost "ls ${{ inputs.vmpath || '/mnt/host' }}; exit" | grep justcheck.txt;
+        # The ssh config of the vm does not count for localhost, so name its key.
+        vm_key=$(ssh -G 10022 | sed -n 's/^identityfile //p' | head -n 1)
+        ssh -v -i "$vm_key" -p 20022 -o StrictHostKeyChecking=accept-new ${{ inputs.user || 'root' }}@localhost "ls ${{ inputs.vmpath || '/mnt/host' }}; exit" | grep justcheck.txt;
 
     # Only the test DNS server knows this name (.github/fake_dns.py). The
     # pause lets a guest that rewrites its DNS settings late do so.
