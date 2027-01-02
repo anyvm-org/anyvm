@@ -1057,6 +1057,219 @@ class MainHeadlessTests(unittest.TestCase):
         return [name for directory in directories if directory.exists()
                 for name in os.listdir(directory) if name.endswith(".part")]
 
+    IMAGE = "alpine-3.24.qcow2.zst"
+    KEYS = ("alpine-3.24-host.id_rsa", "alpine-3.24-id_rsa.pub")
+    PROFILE = "alpine-3.24.profile.json"
+
+    @contextlib.contextmanager
+    def downloads_end(self):
+        """A run that stops early does not wait for its download threads. Wait
+        here, while they still find the mocks and the temporary directory."""
+        before = threading.enumerate()
+        try:
+            yield
+        finally:
+            for thread in threading.enumerate():
+                if thread not in before:
+                    thread.join(5)
+
+    def first_start(self, *args, fail=(), together=(), profile=True, held=None):
+        """Start a release whose files are not all on disk, up to launch_qemu().
+        Each file named in `together` arrives only when all of these have been
+        asked for, the small ones not before the event `held`, if given.
+        `profile` is False for a release without one, or more of its content.
+        Return (stderr, [(file, with progress), ...])."""
+        asked = []
+        all_asked = threading.Barrier(len(together) or 1)
+
+        def download(url, dest, debug=False, progress=True):
+            name = url.rsplit("/", 1)[1]
+            asked.append((name, progress))
+            if name in together:
+                all_asked.wait(5)
+            if name != self.IMAGE:  # still on its way when the image is there
+                (held or threading.Event()).wait(5 if held else 0.1)
+            if name in fail:
+                return False
+            content = name
+            if name == self.PROFILE:
+                content = {"anyvm_profile_version": 1, "net_card": "virtio-net-pci"}
+                content.update(profile if isinstance(profile, dict) else {})
+            Path(dest).write_text(json.dumps(content), encoding="ascii")
+            return True
+
+        def unpack(command, **_):
+            if "-o" in command:
+                Path(command[command.index("-o") + 1]).write_bytes(b"image")
+            return 0
+
+        self.patch(AV, "download_file", mock.Mock(side_effect=download))
+        self.patch(AV, "download_optional_parts", mock.Mock(return_value=True))
+        self.patch(AV, "check_url_exists", mock.Mock(side_effect=lambda url, *_: profile or ".qcow2" in url))
+        self.patch(AV, "private_key_too_open", mock.Mock(return_value=None))
+        self.patch(AV.subprocess, "call", unpack)
+        self.launch.reset_mock()
+        self.launch.side_effect = OSError("stopped at launch")
+        _, _, stderr = self.invoke("--builder", "2.9.0", "--release", "3.24", "--vnc", "off", *args)
+        return stderr, sorted(asked)
+
+    def test_small_files_download_beside_the_image(self):
+        small = self.KEYS + (self.PROFILE,)
+        expected = sorted([(name, False) for name in small] + [(self.IMAGE, True)])
+        for args in ((), ("--cache-dir", str(self.root / "cache"))):
+            with self.subTest(args=args):
+                self.data_dir = self.root / "data{}".format(len(args))
+                directory = self.data_dir / "alpine" / "v2.9.0"
+                _, asked = self.first_start(*args, together=small + (self.IMAGE,))
+                self.assertEqual(asked, expected)
+                self.assertEqual([name for name in small if not (directory / name).exists()], [])
+                if args:
+                    cached = os.listdir(self.root / "cache" / "alpine" / "v2.9.0")
+                    self.assertEqual(sorted(cached), sorted(self.KEYS + ("alpine-3.24.qcow2",)))
+                self.launch.assert_called_once()
+
+    def test_only_missing_small_files_are_downloaded(self):
+        cache = self.root / "cache" / "alpine" / "v2.9.0"
+        cache.mkdir(parents=True)
+        cached = ("--cache-dir", str(self.root / "cache"))
+        for args, there, in_cache, missing in (
+                ((), (), (), self.KEYS + (self.PROFILE,)),
+                ((), self.KEYS, (), (self.PROFILE,)),
+                ((), self.KEYS[:1] + (self.PROFILE,), (), self.KEYS[1:]),
+                (("--ssh-port", "off"), (), (), (self.PROFILE,)),
+                (cached, self.KEYS + (self.PROFILE,), (), ()),
+                (cached, (self.PROFILE,), self.KEYS, ()),
+                (cached, (), self.KEYS[:1], self.KEYS[1:] + (self.PROFILE,))):
+            with self.subTest(args=args, there=there, in_cache=in_cache):
+                self.data_dir = Path(tempfile.mkdtemp(dir=self.root))
+                directory, _ = self.release_image("alpine", "3.24")
+                for name in self.KEYS:
+                    (cache / name).unlink(missing_ok=True)
+                for where, names in ((directory, there), (cache, in_cache)):
+                    for name in names:
+                        (where / name).write_text('{"anyvm_profile_version": 1}', encoding="ascii")
+                _, asked = self.first_start(*args, together=missing)
+                self.assertEqual(asked, sorted((name, False) for name in missing))
+                wanted = (self.PROFILE,) if "off" in args else self.KEYS + (self.PROFILE,)
+                self.assertEqual(sorted(os.listdir(directory)), sorted(wanted + ("alpine-3.24.qcow2",)))
+                self.launch.assert_called_once()
+
+    def test_key_that_cannot_be_downloaded_stops_the_run(self):
+        for cached in (False, True):
+            for key, more in ((self.KEYS[0], ()), (self.KEYS[1], ("--accept-vm-ssh",))):
+                with self.subTest(cached=cached, key=key), mock.patch.object(AV, "log") as log:
+                    args = ("--cache-dir", tempfile.mkdtemp(dir=self.root)) if cached else ()
+                    self.data_dir = Path(tempfile.mkdtemp(dir=self.root))
+                    self.release_image("alpine", "3.24")
+                    stderr, asked = self.first_start(*args, *more, fail=(key,))
+                    self.assertEqual([name for name, _ in asked].count(key), 1)
+                    self.assertIn(key, stderr)
+                    self.assertIn("Could not download", stderr)
+                    self.assertNotIn("Could not save", str(log.call_args_list))
+                    self.launch.assert_not_called()
+
+    def test_key_that_is_not_needed_may_be_missing(self):
+        for fail, profile in ((self.KEYS[1:], True), (self.KEYS, {"transport": "telnet"})):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory(dir=self.root) as data:
+                _, asked = self.first_start("--data-dir", data, fail=fail, profile=profile)
+                self.assertEqual(len(asked), 4)
+                self.launch.assert_called_once()
+
+    def test_key_of_a_faster_run_is_not_copied_again(self):
+        directory, _ = self.release_image("alpine", "3.24")
+        cache = self.root / "cache" / "alpine" / "v2.9.0"
+        cache.mkdir(parents=True)
+        for name in self.KEYS:
+            (cache / name).write_text("cached", encoding="ascii")
+        fetch_together = AV.fetch_together
+
+        def fetch(*args):
+            finish = fetch_together(*args)
+            for name in self.KEYS:
+                (directory / name).write_text("theirs", encoding="ascii")
+            return finish
+
+        with mock.patch.object(AV, "fetch_together", fetch), \
+                mock.patch.object(AV, "copy_complete", self.forbidden("copy_complete")):
+            self.first_start("--cache-dir", str(self.root / "cache"))
+        self.launch.assert_called_once()
+        for name in self.KEYS:
+            self.assertEqual((directory / name).read_text(encoding="ascii"), "theirs")
+
+    def test_cached_key_that_cannot_be_copied_is_missing(self):
+        copy_complete = AV.copy_complete
+        for number, name in enumerate(self.KEYS):
+            with self.subTest(name=name), mock.patch.object(AV, "log") as log:
+                self.data_dir = self.root / "data{}".format(number)
+                path = self.release_image("alpine", "3.24")[0] / name
+
+                def copy(src, dst):
+                    if dst == str(path):
+                        raise PermissionError("in use")
+                    copy_complete(src, dst)
+
+                with mock.patch.object(AV, "copy_complete", copy):
+                    stderr, _ = self.first_start("--cache-dir", str(self.root / "cache"))
+                self.assertIn(mock.call("Could not save {}: in use".format(path)), log.call_args_list)
+                self.assertEqual(self.launch.called, name != self.KEYS[0])
+                self.assertEqual("Could not download " + name in stderr, name == self.KEYS[0])
+
+    def test_debug_output_of_the_small_files(self):
+        with mock.patch.object(AV, "debuglog") as debuglog:
+            self.first_start("--debug", "--cache-dir", str(self.root / "cache"), profile=False)
+        lines = "\n".join(call[0][1] for call in debuglog.call_args_list if call[0][0])
+        for name in self.KEYS:
+            self.assertIn("Copying {} from cache to: ".format(name), lines)
+        self.assertIn("No guest profile from https://", lines)
+        self.assertEqual([call[0][1] for call in AV.check_url_exists.call_args_list
+                          if self.PROFILE in call[0][0]], [True])
+        self.assertEqual([call[0][2] for call in AV.download_file.call_args_list], [True] * 3)
+
+    def test_failed_image_does_not_wait_for_the_small_files(self):
+        held = threading.Event()
+        small = self.KEYS + (self.PROFILE,)
+        with self.downloads_end():
+            start = AV.time.monotonic()
+            stderr, asked = self.first_start(together=small + (self.IMAGE,), fail=(self.IMAGE,), held=held)
+            self.assertLess(AV.time.monotonic() - start, 4)
+            self.assertEqual(os.listdir(self.data_dir / "alpine" / "v2.9.0"), [])
+            held.set()
+        self.assertIn("Failed to download image", stderr)
+        self.assertEqual(len(asked), 4)
+
+    def test_downloaded_files_are_ready_for_the_launch(self):
+        self.first_start()
+        self.assertIn("virtio-net-pci,netdev=net0", self.launch.call_args[0][0])
+        if os.name != "nt":
+            key = self.data_dir / "alpine" / "v2.9.0" / self.KEYS[0]
+            self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600)
+
+    def test_interrupted_copy_of_a_cached_key_is_not_used(self):
+        directory, _ = self.release_image("alpine", "3.24")
+        cache = self.root / "cache" / "alpine" / "v2.9.0"
+        cache.mkdir(parents=True)
+        for name in self.KEYS:
+            (cache / name).write_bytes(b"cached " + name.encode("ascii"))
+
+        def interrupted(source, dest):
+            Path(dest).write_bytes(b"c")
+            raise KeyboardInterrupt()
+
+        args = ("--cache-dir", str(self.root / "cache"))
+        with mock.patch.object(AV.shutil, "copy2", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.first_start(*args)
+        self.assertEqual([name for name in self.KEYS if (directory / name).exists()], [])
+        self.first_start(*args)
+        for name in self.KEYS:
+            self.assertEqual((directory / name).read_bytes(), b"cached " + name.encode("ascii"))
+
+    def test_release_without_a_profile_is_asked_once(self):
+        self.release_image("alpine", "3.24")
+        _, asked = self.first_start(profile=False)
+        self.assertEqual(asked, [(name, False) for name in self.KEYS])
+        AV.check_url_exists.assert_called_once()
+        self.launch.assert_called_once()
+
     def fake_download(self, url_expected, content, result=True):
         def download(url, dest, debug=False):
             self.assertEqual(url, url_expected)
@@ -1308,7 +1521,8 @@ class MainHeadlessTests(unittest.TestCase):
         with mock.patch.object(AV, "download_file", download), \
                 mock.patch.object(AV, "download_optional_parts", optional_parts), \
                 mock.patch.object(AV, "check_url_exists", lambda url, *rest: url.endswith(ending)), \
-                mock.patch.object(AV.subprocess, "call", call):
+                mock.patch.object(AV.subprocess, "call", call), \
+                self.downloads_end():
             return self.invoke("--builder", "2.9.0", "--release", "3.24", "--ssh-port", "off",
                                "--vnc", "off", *args)
 

@@ -316,11 +316,11 @@ def log(msg):
         # Clear current line (progress bar) and move cursor to beginning,
         # then emit each line with an explicit CR+LF so we don't depend on
         # the TTY's ONLCR mode being on (something upstream sometimes flips it).
-        sys.stdout.write("\r\x1b[K")
-        sys.stdout.write(line.replace("\n", "\r\n") + "\r\n")
+        # One write, so that lines of different threads do not mix.
+        sys.stdout.write("\r\x1b[K" + line.replace("\n", "\r\n") + "\r\n")
         sys.stdout.flush()
     else:
-        print(line)
+        sys.stdout.write(line + "\n")
         sys.stdout.flush()
 
 def user_cache_dir():
@@ -431,7 +431,7 @@ def debuglog(enabled, msg):
             sys.stdout.write(line.replace("\n", "\r\n") + "\r\n")
             sys.stdout.flush()
         else:
-            print(line)
+            sys.stdout.write(line + "\n")
             # Flush every line so CI logs reflect real time. Without this,
             # debuglog output is block-buffered when stdout is a pipe and
             # a hang in anyvm.py would lose all in-flight trace messages.
@@ -3850,11 +3850,11 @@ def download_file_multithread(url, dest, total_size, show_progress, debug=False)
     debuglog(debug, "multithread download succeeded: {}".format(dest))
     return True
 
-def download_file(url, dest, debug=False):
+def download_file(url, dest, debug=False, progress=True):
     """Download url to dest. True on success; on failure dest is not created,
     and a file already there is left as it was."""
     log("Downloading " + url)
-    show_progress = sys.stdout.isatty()
+    show_progress = progress and sys.stdout.isatty()
 
     size, can_range = get_remote_file_info(url, debug)
     if can_range and size > 0:
@@ -3933,6 +3933,45 @@ def download_file(url, dest, debug=False):
             if i < attempts - 1:
                 time.sleep(min(30, 2 ** (i + 1)))
     return False
+
+
+def fetch_together(files, debug=False):
+    """Start to download every (url, dest, optional) whose dest is missing,
+    all at once, and return a function that waits for them and gives them
+    their names. Meant for the small files next to an image: each takes
+    several round trips, which cost nothing while the image itself downloads.
+    An optional file may be absent from the release. One that could not be
+    downloaded or saved is missing afterwards."""
+    jobs = []
+    errors = []
+
+    def fetch(url, part, optional):
+        try:
+            if not optional or check_url_exists(url, debug):
+                download_file(url, part, debug, progress=False)
+        except Exception as exc:
+            errors.append(exc)
+
+    for url, dest, optional in files:
+        if not os.path.exists(dest):
+            part = partial_path(dest)
+            t = threading.Thread(target=fetch, args=(url, part, optional))
+            t.daemon = True
+            t.start()
+            jobs.append((t, part, dest))
+
+    def finish():
+        for t, part, dest in jobs:
+            t.join()
+            if errors:
+                raise errors[0]
+            if os.path.exists(part):
+                try:
+                    publish_image(part, dest)
+                except OSError as exc:
+                    log("Could not save {}: {}".format(dest, exc))
+                    remove_quietly(part)
+    return finish
 
 
 # Size of every part but the last of a split image asset: base-builder's
@@ -11072,6 +11111,32 @@ def _main(status_holder):
                 os.makedirs(cache_output_dir)
             cached_qcow2 = os.path.join(cache_output_dir, os.path.basename(qcow_name))
 
+        vm_name = "{}-{}".format(config['os'], config['release'])
+        if config['arch'] and config['arch'] != "x86_64":
+            vm_name += "-" + config['arch']
+
+        hostid_url = "https://github.com/{}/releases/download/v{}/{}-host.id_rsa".format(builder_repo, config['builder'], vm_name)
+        hostid_file = (os.path.join(output_dir, hostid_url.split('/')[-1])
+                       if not config['ssh_disabled'] else None)
+        vmpub_url = "https://github.com/{}/releases/download/v{}/{}-id_rsa.pub".format(builder_repo, config['builder'], vm_name)
+        vmpub_file = (os.path.join(output_dir, vmpub_url.split('/')[-1])
+                      if not config['ssh_disabled'] else None)
+        profile_file = os.path.join(output_dir, vm_name + ".profile.json")
+        profile_url = "https://github.com/{}/releases/download/v{}/{}.profile.json".format(
+            builder_repo, config['builder'], vm_name)
+
+        # Get these three while the image downloads. A key missing here goes
+        # to the cache first, if there is one.
+        small_files = [(profile_url, profile_file, True)]
+        cached_keys = []
+        for url, path in ((hostid_url, hostid_file), (vmpub_url, vmpub_file)):
+            if path and not os.path.exists(path):
+                if cached_qcow2:
+                    cached_keys.append((os.path.join(cache_output_dir, os.path.basename(path)), path))
+                    path = cached_keys[-1][0]
+                small_files.append((url, path, False))
+        finish_small_files = fetch_together(small_files, config['debug'])
+
         if config['snapshot'] and cached_qcow2 and os.path.exists(cached_qcow2):
             debuglog(config['debug'], "Snapshot mode: Using cached qcow2 directly: {}".format(cached_qcow2))
             qcow_name = cached_qcow2
@@ -11213,34 +11278,19 @@ def _main(status_holder):
                     except OSError as e:
                         fatal("Extraction failed: {}: {}".format(qcow_name, e))
 
-        # Key files
-        vm_name = "{}-{}".format(config['os'], config['release'])
-        if config['arch'] and config['arch'] != "x86_64":
-            vm_name += "-" + config['arch']
+        finish_small_files()
+        for cached_key, path in cached_keys:
+            if os.path.exists(cached_key) and not os.path.exists(path):
+                debuglog(config['debug'], "Copying {} from cache to: {}".format(os.path.basename(path), path))
+                try:
+                    copy_complete(cached_key, path)
+                except OSError as exc:
+                    log("Could not save {}: {}".format(path, exc))
 
-        hostid_url = "https://github.com/{}/releases/download/v{}/{}-host.id_rsa".format(builder_repo, config['builder'], vm_name)
-        hostid_file = (os.path.join(output_dir, hostid_url.split('/')[-1])
-                       if not config['ssh_disabled'] else None)
+        # Key files
         # protect_cached_status_path() already refused a --status-file at
         # this key and the public key below, before the first status write.
 
-        if hostid_file and not os.path.exists(hostid_file):
-            if config.get('cachedir'):
-                rel_path = os.path.relpath(output_dir, working_dir)
-                cache_output_dir = os.path.join(config['cachedir'], rel_path)
-                if not os.path.exists(cache_output_dir):
-                    debuglog(config['debug'], "Creating cache directory: {}".format(cache_output_dir))
-                    os.makedirs(cache_output_dir)
-                cached_hostid = os.path.join(cache_output_dir, os.path.basename(hostid_file))
-                if not os.path.exists(cached_hostid):
-                    debuglog(config['debug'], "host.id_rsa not found in cache, downloading to: {}".format(cached_hostid))
-                    download_file(hostid_url, cached_hostid, config['debug'])
-                if os.path.exists(cached_hostid):
-                    debuglog(config['debug'], "Copying host.id_rsa from cache to: {}".format(hostid_file))
-                    shutil.copy2(cached_hostid, hostid_file)
-            else:
-                download_file(hostid_url, hostid_file, config['debug'])
-        
         if hostid_file and os.path.exists(hostid_file):
             if IS_WINDOWS:
                 tighten_windows_permissions(hostid_file)
@@ -11265,42 +11315,15 @@ def _main(status_holder):
                           "to /etc/wsl.conf and restart the distro "
                           "(wsl --terminate <distro>).".format(hostid_file, bad_mode))
 
-        vmpub_url = "https://github.com/{}/releases/download/v{}/{}-id_rsa.pub".format(builder_repo, config['builder'], vm_name)
-        vmpub_file = (os.path.join(output_dir, vmpub_url.split('/')[-1])
-                      if not config['ssh_disabled'] else None)
-        if vmpub_file and not os.path.exists(vmpub_file):
-            if config.get('cachedir'):
-                rel_path = os.path.relpath(output_dir, working_dir)
-                cache_output_dir = os.path.join(config['cachedir'], rel_path)
-                if not os.path.exists(cache_output_dir):
-                    debuglog(config['debug'], "Creating cache directory: {}".format(cache_output_dir))
-                    os.makedirs(cache_output_dir)
-                cached_vmpub = os.path.join(cache_output_dir, os.path.basename(vmpub_file))
-                if not os.path.exists(cached_vmpub):
-                    debuglog(config['debug'], "id_rsa.pub not found in cache, downloading to: {}".format(cached_vmpub))
-                    download_file(vmpub_url, cached_vmpub, config['debug'])
-                if os.path.exists(cached_vmpub):
-                    debuglog(config['debug'], "Copying id_rsa.pub from cache to: {}".format(vmpub_file))
-                    shutil.copy2(cached_vmpub, vmpub_file)
-            else:
-                download_file(vmpub_url, vmpub_file, config['debug'])
-
         # Guest hardware profile: the single source of truth for the launch
         # (see load_guest_profile). Published beside the image and named like
         # it (<vm_name>.profile.json). Gated on check_url_exists so a release
         # that predates the profile asset never caches a 404 body; absent /
         # unreadable -> guest_profile stays None -> built-in logic.
-        profile_file = os.path.join(output_dir, vm_name + ".profile.json")
         if os.path.exists(profile_file):
             guest_profile = load_guest_profile(profile_file, config['debug'])
         else:
-            profile_url = "https://github.com/{}/releases/download/v{}/{}.profile.json".format(
-                builder_repo, config['builder'], vm_name)
-            if check_url_exists(profile_url, config['debug']):
-                download_file(profile_url, profile_file, config['debug'])
-                guest_profile = load_guest_profile(profile_file, config['debug'])
-            else:
-                debuglog(config['debug'], "No guest profile at {} (release predates it); using built-in launch logic".format(profile_url))
+            debuglog(config['debug'], "No guest profile from {}; using built-in launch logic".format(profile_url))
 
     # Remote-exec transport: profile "transport" key wins; otherwise plan9,
     # reactos, libernt, riscos and redox always mean telnet -- 9front has no

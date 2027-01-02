@@ -329,6 +329,7 @@ class Server(http.server.BaseHTTPRequestHandler):
     body = b"abcd"
     sent = b"abcd"
     length = True
+    status = 200
 
     def log_message(self, *args):
         pass
@@ -339,11 +340,32 @@ class Server(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        self.send_response(200)
+        self.send_response(self.status)
         if self.length:
             self.send_header("Content-Length", str(len(self.body)))
         self.end_headers()
         self.wfile.write(self.sent)
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
+
+
+class Ranges(Server):
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.body)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self):
+        ranged = self.headers.get("Range")
+        if ranged and self.broken:
+            self.send_error(500)
+        else:
+            self.status = 206 if ranged else 200
+            Server.do_GET(self)
 
 
 class DownloadTest(TempDirCase):
@@ -377,6 +399,111 @@ class DownloadTest(TempDirCase):
                 self.assertTrue(self.download(url))
                 self.assertEqual(self.read("image"), b"abcd")
                 self.assertIn(progress, out.getvalue())
+
+    def test_download_without_progress(self):
+        for ranges, broken in ((False, False), (True, False), (True, True)):
+            url = self.serve(**(dict(vars(Ranges), broken=broken) if ranges else {}))
+            lines = ["Downloading " + url] + ["Falling back to single-thread download..."] * broken
+            for progress in (False, True):
+                self.log.reset_mock()
+                with self.subTest(ranges=ranges, broken=broken, progress=progress), \
+                        mock.patch.object(anyvm.time, "sleep"), \
+                        mock.patch.object(sys, "stdout", Terminal()) as out:
+                    self.assertTrue(anyvm.download_file(url, self.path("image"), progress=progress))
+                    self.assertEqual(self.read("image"), b"abcd")
+                    self.assertEqual("100%" in out.getvalue(), progress)
+                    self.assertEqual(bool(out.getvalue()), progress)
+                    self.assertEqual(self.log.mock_calls, [mock.call(line) for line in lines])
+
+    def test_failed_download_without_progress(self):
+        for served in ({"status": 404}, {"sent": b"ab"}):
+            url = self.serve(**served)
+            for progress in (False, True):
+                with self.subTest(served=served, progress=progress), \
+                        mock.patch.object(anyvm.time, "sleep"), \
+                        mock.patch.object(sys, "stdout", Terminal()) as out:
+                    self.assertFalse(anyvm.download_file(url, self.path("image"), progress=progress))
+                    self.assertEqual(bool(out.getvalue()), progress)
+                    self.assertEqual(os.listdir(self.dir), [])
+
+    def test_missing_files_are_fetched_together(self):
+        together = threading.Barrier(3)
+        asked = []
+
+        class Slow(Server):
+            def do_GET(self):
+                asked.append(self.path)
+                if self.path == "/image-absent":
+                    return self.send_error(404)
+                if self.path != "/image-c" or asked.count(self.path) > 1:  # the first one is the check
+                    together.wait(5)  # answers only when all three are on their way
+                Server.do_GET(self)
+
+        url = self.serve(do_GET=Slow.do_GET)
+        self.write("there", b"old")
+        with mock.patch.object(anyvm.time, "sleep"):
+            anyvm.fetch_together([(url + "-" + n, self.path(n), n in ("c", "absent"))
+                                  for n in ("a", "b", "c", "absent", "there")])()
+        self.assertEqual({n: self.read(n) for n in os.listdir(self.dir)},
+                         {"a": b"abcd", "b": b"abcd", "c": b"abcd", "there": b"old"})
+        self.assertEqual(sorted(asked), ["/image-a", "/image-absent", "/image-b", "/image-c", "/image-c"])
+        self.assertEqual(sorted(call[0][0] for call in self.log.call_args_list),
+                         ["Downloading " + url + "-" + n for n in "abc"])
+
+    def test_fetched_file_gets_its_name_at_the_end(self):
+        def download(url, dest, debug=False, progress=True):
+            with open(dest, "wb") as f:
+                f.write(b"ours")
+            done.set()
+
+        for theirs in (None, b"theirs"):
+            done = threading.Event()
+            with self.subTest(theirs=theirs), mock.patch.object(anyvm, "download_file", download):
+                finish = anyvm.fetch_together([("http://host/key", self.path("key"), False)])
+                self.assertTrue(done.wait(5))
+                self.assertFalse(os.path.exists(self.path("key")))
+                if theirs:  # another run was faster, its ssh uses the file now
+                    self.write("key", theirs)
+                finish()
+                self.assertEqual((self.read("key"), os.listdir(self.dir)), (theirs or b"ours", ["key"]))
+                os.remove(self.path("key"))
+
+    def test_fetched_file_that_cannot_get_its_name_is_missing(self):
+        finish = anyvm.fetch_together([(self.serve(), self.path("key"), False)])
+        with mock.patch.object(anyvm, "publish_image", side_effect=PermissionError("in use")):
+            finish()
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertEqual(self.log.call_args, mock.call("Could not save {}: in use".format(self.path("key"))))
+
+    def test_error_in_a_fetch_reaches_the_caller(self):
+        with mock.patch.object(anyvm, "download_file", side_effect=RuntimeError("can't start new thread")):
+            finish = anyvm.fetch_together([("http://host/x", self.path("x"), False)])
+            with self.assertRaisesRegex(RuntimeError, "new thread"):
+                finish()
+
+    def test_end_of_the_run_does_not_wait_for_a_fetch(self):
+        daemon = []
+        with mock.patch.object(anyvm, "download_file",
+                               lambda *args, **kwargs: daemon.append(threading.current_thread().daemon)):
+            anyvm.fetch_together([("http://host/x", self.path("x"), False)])()
+        self.assertEqual(daemon, [True])
+
+    def test_log_line_is_one_write(self):
+        self.doCleanups()  # the real log()
+        for tty in (False, True):
+            with self.subTest(debug=True, tty=tty), mock.patch.object(sys, "stdout") as out:
+                out.isatty.return_value = tty
+                anyvm.debuglog(True, "one\ntwo")
+                self.assertEqual(out.write.call_count, 1)
+                self.assertTrue(out.write.call_args[0][0].endswith("] one\r\ntwo\r\n" if tty else "] one\ntwo\n"))
+        for tty in (False, True):
+            with self.subTest(tty=tty), mock.patch.object(sys, "stdout") as out:
+                out.isatty.return_value = tty
+                anyvm.log("one\ntwo")
+                self.assertEqual(out.write.call_count, 1)
+                text = out.write.call_args[0][0]
+                self.assertEqual(text.startswith("\r\x1b[K["), tty)
+                self.assertTrue(text.endswith("] one\r\ntwo\r\n" if tty else "] one\ntwo\n"))
 
     def test_empty_part_is_not_accepted(self):
         self.write("image", b"first")
