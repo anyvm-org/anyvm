@@ -686,6 +686,8 @@ python3 anyvm.py --os alpine --qcow2 /data/alpine.qcow2 --qcow2-sha256 <hex> \
   - The first record is written as soon as the arguments are checked, so a stale record from an earlier run never survives a failed start; a failed run ends with `failed`. Only `--supervise` keeps the file current until the VM stops; without it the last write is the one made before anyvm exits.
   - Conflicts with `--attach`, which starts no VM of its own.
 
+- `--download-only`: Download and unpack the image and its key files, then exit. Needs no QEMU, so it can run while QEMU is still being installed; a start with the same `--data-dir` and `--cache-dir` uses what it downloaded.
+  - Example: `python3 anyvm.py --os freebsd --release 15.1 --download-only`
 - `--dry-run`: Print the QEMU command line as JSON (`{"qemu": [...]}`) on the last line of standard output and exit without starting the VM (it may still run `qemu-system-* --version` probes). It uses only local files (the `--qcow2` image, or one already extracted under `--data-dir` or `--cache-dir`), creates no files and downloads nothing.
   - Example: `python3 anyvm.py --os alpine --qcow2 /data/alpine.qcow2 --dry-run`
 

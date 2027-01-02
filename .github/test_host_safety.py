@@ -1,5 +1,6 @@
 """Copy-back, downloads and the ssh setup must not damage files of the user."""
 import errno
+import functools
 import http.server
 import importlib.util
 import io
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from unittest import mock
 
 ANYVM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -817,6 +819,374 @@ class DownloadTest(TempDirCase):
         anyvm.copy_complete(self.write("cached", b"image"), self.path("image"))
         self.assertEqual(self.read("image"), b"disk of a running VM")
         self.assertEqual(sorted(os.listdir(self.dir)), ["cached", "image"])
+
+
+class Release(Server):
+    """GitHub: /asset leads to a signed URL, which answers ranges until it
+    expires. asked collects the ranges that each of the two got."""
+    def do_HEAD(self):
+        self.reply(b"")
+
+    def do_GET(self):
+        self.reply(None)
+
+    def reply(self, data):
+        name, _, key = self.path[1:].partition("?")
+        body = self.assets.get(name)
+        first, last = (self.headers["Range"] or "=0-0").split("=")[1].split("-")
+        if data is None and self.headers["Range"]:
+            self.asked.append((name, bool(key), int(first), int(last)))
+        if body is None:
+            return self.send_error(404)
+        if not key:
+            self.send_response(302)
+            self.send_header("Location", "/{}?{}".format(name, self.keys[-1]))
+            self.send_header("Content-Length", "0")
+            return self.end_headers()
+        if key != self.keys[-1]:
+            return self.send_error(403)
+        if data is None:
+            data = self.piece(body[int(first):int(last) + 1], int(first))
+            if data is None:
+                return self.send_error(500)
+        self.send_response(206 if self.headers["Range"] else 200)
+        self.send_header("Content-Length", str(len(data) if self.headers["Range"] else len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        if self.headers["Range"]:
+            self.send_header("Content-Range", "bytes {}-{}/{}".format(first, last, len(body)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def piece(self, data, first):
+        return data
+
+
+class ImageDownloadTest(TempDirCase):
+    serve = DownloadTest.serve
+
+    def serve_release(self, assets, **attributes):
+        self.asked, self.keys = [], ["key"]
+        url = self.serve(**dict(vars(Release), assets=assets, asked=self.asked, keys=self.keys,
+                                **attributes))
+        return url[:-len("image")]
+
+    def setUp(self):
+        TempDirCase.setUp(self)
+        for target, name, value in ((anyvm, "RANGE_BYTES", 1000), (anyvm.time, "sleep", lambda s: None)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_image_that_is_refused_at_its_end(self):
+        zstd = mock.Mock()
+        zstd.stdin.close.side_effect = BrokenPipeError("broken pipe")
+        zstd.wait.return_value = 0
+        with mock.patch.object(anyvm.subprocess, "Popen", return_value=zstd), \
+                mock.patch.object(anyvm, "stream_image", return_value=True), \
+                mock.patch.object(anyvm, "fatal", side_effect=SystemExit), self.assertRaises(SystemExit):
+            anyvm.unzstd_url("http://host/a.zst", self.path("image"))
+
+    def wait_for(self, condition):
+        for _ in range(1000):
+            if condition():
+                return
+            threading.Event().wait(0.01)
+        self.fail("waited 10 s")
+
+    def compressed(self, data):
+        return subprocess.run(["zstd", "-q", "-c"], input=data, stdout=subprocess.PIPE, check=True).stdout
+
+    def split(self, data, size):
+        return {"a.zst" + (".%d" % i if i else ""): data[i * size:(i + 1) * size]
+                for i in range((len(data) + size - 1) // size)}
+
+    def test_pieces_arrive_in_order(self):
+        data = os.urandom(20500)
+
+        def late(handler, piece, first):
+            if first == 0:
+                threading.Event().wait(0.3)
+            return piece
+
+        for body in (data, data[:1000], data[:1], data[:1001]):
+            got = []
+            with self.subTest(size=len(body)):
+                url = self.serve_release({"a": body}, piece=late)
+                self.assertTrue(anyvm.download_ranges(url + "a", len(body), got.append))
+                self.assertEqual(b"".join(got), body)
+                self.assertEqual(sorted(a[2:] for a in self.asked if a[1]),
+                                 [(i, min(i + 1000, len(body)) - 1) for i in range(0, len(body), 1000)])
+
+    def test_signed_url_is_used_until_it_expires(self):
+        data = os.urandom(30000)
+        got = []
+
+        def write(piece):
+            got.append(piece)
+            if len(got) == 10:
+                self.keys.append("new")
+
+        url = self.serve_release({"a": data})
+        self.assertTrue(anyvm.download_ranges(url + "a", len(data), write))
+        self.assertEqual(b"".join(got), data)
+        through_github = [a for a in self.asked if not a[1]]
+        self.assertTrue(2 <= len(through_github) <= 12, through_github)
+
+    def test_piece_continues_where_it_stopped(self):
+        def short(handler, piece, first):
+            return piece[:300] if first in (1000, 1300) else piece
+
+        data, got = os.urandom(3000), []
+        url = self.serve_release({"a": data}, piece=short)
+        self.assertTrue(anyvm.download_ranges(url + "a", len(data), got.append))
+        self.assertEqual(b"".join(got), data)
+        self.assertEqual(sorted(a[2:] for a in self.asked if a[1]),
+                         [(0, 999), (1000, 1999), (1300, 1999), (1600, 1999), (2000, 2999)])
+
+    def test_slow_reader_does_not_fill_the_memory(self):
+        ahead = []
+
+        def write(piece):
+            threading.Event().wait(0.05)
+            ahead.append(max(a[2] for a in self.asked) // 1000 - len(ahead))
+
+        url = self.serve_release({"a": bytes(40000)})
+        self.assertTrue(anyvm.download_ranges(url + "a", 40000, write))
+        self.assertEqual(len(ahead), 40)
+        self.assertLess(max(ahead), anyvm.RANGES_AHEAD)
+
+    def test_piece_that_cannot_be_downloaded(self):
+        got = []
+        url = self.serve_release({"a": bytes(20000)}, piece=lambda h, piece, first: piece if first != 5000 else None)
+        self.assertFalse(anyvm.download_ranges(url + "a", 20000, got.append))
+        self.assertEqual(len(b"".join(got)), 5000)
+        self.assertEqual(sum(a[1:3] == (True, 5000) for a in self.asked), 5)
+
+    def test_progress_of_the_pieces(self):
+        for tty in (False, True):
+            url = self.serve_release({"a": bytes(5000)})
+            with self.subTest(tty=tty), mock.patch.object(sys, "stdout", Terminal()) as out:
+                self.assertTrue(anyvm.download_ranges(url + "a", 5000, len, show_progress=tty))
+                self.assertEqual("100%" in out.getvalue(), tty)
+                self.assertEqual(out.getvalue().endswith("\n"), tty)
+
+    def test_all_parts_of_an_image(self):
+        data = os.urandom(5000)
+        with mock.patch.object(anyvm, "IMAGE_PART_BYTES", 2500), \
+                mock.patch.object(anyvm, "RANGE_BYTES", 700):
+            for size in (5000, 4000, 2000):  # 5000: the second part has the full size, the third is a 404
+                got = []
+                with self.subTest(size=size):
+                    url = self.serve_release(self.split(data[:size], 2500))
+                    self.assertTrue(anyvm.stream_image(url + "a.zst", got.append))
+                    self.assertEqual(b"".join(got), data[:size])
+
+    def test_part_that_cannot_be_probed_or_downloaded(self):
+        with mock.patch.object(anyvm, "IMAGE_PART_BYTES", 2500):
+            url = self.serve_release(self.split(bytes(4000), 2500))
+            with mock.patch.object(anyvm, "probe_url", return_value=None):
+                self.assertFalse(anyvm.stream_image(url + "a.zst", len))
+            with mock.patch.object(anyvm, "probe_url", return_value=True):
+                self.assertTrue(anyvm.stream_image(url + "a.zst", len))
+                url = self.serve_release(self.split(bytes(2500), 2500))
+                self.assertFalse(anyvm.stream_image(url + "a.zst", len))
+
+    def test_server_without_ranges_is_left_to_the_plain_download(self):
+        got = []
+        self.assertFalse(anyvm.stream_image(self.serve(), got.append))
+        self.assertEqual(got, [])
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_image_unpacks_while_it_downloads(self):
+        data = os.urandom(3000000)
+        image = self.path("image")
+        seen = []
+
+        def last_one_waits(handler, piece, first):
+            deadline = time.time() + 20
+            while first + len(piece) == len(packed) and time.time() < deadline:
+                if os.path.exists(image) and os.path.getsize(image) > 1000000:
+                    seen.extend(os.listdir(self.dir))
+                    break
+                threading.Event().wait(0.05)
+            return piece
+
+        packed = self.compressed(data)
+        url = self.serve_release({"a.zst": packed}, piece=last_one_waits)
+        with mock.patch.object(anyvm, "RANGE_BYTES", 100000):
+            self.assertTrue(anyvm.unzstd_url(url + "a.zst", image))
+        self.assertEqual(seen, ["image"])
+        self.assertTrue(self.read("image") == data)
+        self.assertEqual(os.listdir(self.dir), ["image"])
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_image_that_does_not_arrive_completely(self):
+        packed = self.compressed(os.urandom(50000))
+        url = self.serve_release({"a.zst": packed},
+                                 piece=lambda h, piece, first: piece if first < 20000 else None)
+        self.assertFalse(anyvm.unzstd_url(url + "a.zst", self.path("image")))
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertIn("Falling back", self.log.call_args[0][0])
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_damaged_image_stops_the_run(self):
+        packed = self.compressed(os.urandom(3000000))
+        for body in (bytes(3000000), packed[:-1000], packed[:5000] + bytes(1000) + packed[6000:]):
+            url = self.serve_release({"a.zst": body})
+            with self.subTest(size=len(body)), mock.patch.object(anyvm, "RANGE_BYTES", 100000), \
+                    mock.patch.object(anyvm, "fatal", side_effect=SystemExit) as fatal:
+                with self.assertRaises(SystemExit):
+                    anyvm.unzstd_url(url + "a.zst", self.path("image"))
+                self.assertIn("zstd extraction failed", fatal.call_args[0][0])
+                self.assertEqual(os.listdir(self.dir), [])
+
+    def test_without_zstd_nothing_is_downloaded(self):
+        url = self.serve_release({"a.zst": b"abcd"})
+        with mock.patch.object(anyvm.subprocess, "Popen", side_effect=FileNotFoundError("zstd")):
+            self.assertFalse(anyvm.unzstd_url(url + "a.zst", self.path("image")))
+        self.assertEqual(self.asked, [])
+
+    def test_interrupt_ends_zstd(self):
+        for stream, wait in ((KeyboardInterrupt, [-9]), ([True], [KeyboardInterrupt, -9])):
+            zstd = mock.Mock()
+            zstd.wait.side_effect = wait
+            self.write("image", b"half")
+            with self.subTest(wait=wait), \
+                    mock.patch.object(anyvm.subprocess, "Popen", return_value=zstd), \
+                    mock.patch.object(anyvm, "stream_image", side_effect=stream), \
+                    self.assertRaises(KeyboardInterrupt):
+                anyvm.unzstd_url("http://host/a.zst", self.path("image"))
+            zstd.kill.assert_called_once_with()
+            self.assertEqual(zstd.wait.call_count, len(wait))
+            self.assertEqual(os.listdir(self.dir), [])
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs zstd")
+    def test_error_between_two_parts_is_no_end_of_the_image(self):
+        # zstd accepts what it has: the first part is a complete frame.
+        parts = [self.compressed(b"head"), self.compressed(b"tail")]
+        url = self.serve_release({"a.zst": parts[0], "a.zst.1": parts[1]})
+        with mock.patch.object(anyvm, "IMAGE_PART_BYTES", len(parts[0])):
+            self.assertTrue(anyvm.unzstd_url(url + "a.zst", self.path("image")))
+            self.assertEqual(self.read("image"), b"headtail")
+            os.remove(self.path("image"))
+            self.log.side_effect = [None, OSError("stdout is closed")]
+            with self.assertRaises(OSError):
+                anyvm.unzstd_url(url + "a.zst", self.path("image"))
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_worker_that_cannot_log_ends_the_download(self):
+        def debuglog(enabled, line):
+            if line.startswith("piece"):
+                raise OSError("stdout is closed")
+
+        url = self.serve_release({"a": bytes(3000)}, piece=lambda h, piece, first: None)
+        results = []
+        with mock.patch.object(anyvm, "debuglog", debuglog), \
+                mock.patch.object(threading, "excepthook", lambda args: None):
+            t = threading.Thread(target=lambda: results.append(anyvm.download_ranges(url + "a", 3000, len)))
+            t.daemon = True
+            t.start()
+            t.join(10)
+        self.assertEqual(results, [False])
+
+    def test_pieces_in_memory(self):
+        class Piece(bytearray):  # one that can have a weakref
+            def __init__(self):
+                super().__init__()
+                pieces.append(weakref.ref(self))
+
+        def held(handler, piece, first):
+            if handler.headers["Range"].startswith("bytes=1000-"):
+                self.wait_for(lambda: len(pieces) > anyvm.RANGES_AHEAD)  # all that may be there beside it
+                threading.Event().wait(0.2)
+            most.append(len([p for p in pieces if p() is not None]))
+            return piece
+
+        pieces, most = [], []
+        url = self.serve_release({"a": bytes(20000)}, piece=held)
+        with mock.patch.object(anyvm, "bytearray", Piece, create=True):
+            self.assertTrue(anyvm.download_ranges(url + "a", 20000, len))
+        self.assertEqual((len(pieces), max(most)), (20, anyvm.RANGES_AHEAD))
+
+    def test_no_request_after_the_end(self):
+        gate = threading.Event()
+
+        def held(handler, piece, first):
+            if first:
+                gate.wait(10)
+            return piece
+
+        def write(piece):
+            self.wait_for(lambda: len([a for a in self.asked if a[1]]) >= 5)  # the fifth after the first is done
+            raise OSError("disk full")
+
+        url = self.serve_release({"a": bytes(20000)}, piece=held)
+        before = set(threading.enumerate())
+        patch = mock.patch.object(anyvm.time, "sleep")
+        slept = patch.start()
+        self.addCleanup(patch.stop)
+        with self.assertRaises(OSError):
+            anyvm.download_ranges(url + "a", 20000, write)
+        asked = list(self.asked)
+        workers = set(threading.enumerate()) - before
+        gate.set()
+        for t in workers:
+            t.join(10)
+        self.assertEqual(self.asked, asked)
+        self.assertEqual(slept.call_count, 0)
+
+    def test_whole_file_instead_of_a_piece(self):
+        # It can also be a page of a proxy. Nothing of it is an image.
+        def get(asked, codes, req, timeout):
+            piece = req.get_header("Range")
+            asked.append(piece)
+            answer = io.BytesIO(bytes(1000))
+            code = codes[piece == "bytes=1000-1999"]
+            answer.getcode = lambda: code
+            answer.geturl = lambda: req.full_url
+            answer.headers = {}
+            return answer
+
+        for size, codes, pieces in ((1000, [200], 0), (2000, [200, 200], 0), (2000, [206, 200], 1)):
+            got, asked = [], []
+            answer = functools.partial(get, asked, codes)
+            with self.subTest(size=size, codes=codes), mock.patch.object(anyvm, "urlopen", answer):
+                self.assertFalse(anyvm.download_ranges("http://host/a", size, got.append))
+                self.assertEqual((len(got), sorted(asked)), (pieces, sorted(set(asked))))
+
+    def test_file_that_has_changed(self):
+        # Its size was asked for before. A part of it can be a complete image.
+        url = self.serve_release({"a": bytes(1500)})
+        for size in (1000, 2000):
+            got = []
+            with self.subTest(size=size):
+                self.asked.clear()
+                self.assertFalse(anyvm.download_ranges(url + "a", size, got.append))
+                self.assertEqual(got, [])
+                self.assertEqual(len([a for a in self.asked if a[1:3] == (True, 0)]), 1)  # one attempt
+
+    def test_changed_size_with_a_space_behind_it(self):
+        def get(req, timeout):
+            answer = io.BytesIO(bytes(1000))
+            answer.getcode = lambda: 206
+            answer.geturl = lambda: req.full_url
+            answer.headers = {"Content-Range": "bytes 0-999/1500 "}
+            return answer
+
+        with mock.patch.object(anyvm, "urlopen", get):
+            self.assertFalse(anyvm.download_ranges("http://host/a", 1000, [].append))
+
+    def test_image_of_unknown_size(self):
+        for size in (0, -1):
+            with self.subTest(size=size), mock.patch.object(anyvm, "get_remote_file_info", return_value=(size, True)), \
+                    mock.patch.object(anyvm, "download_ranges") as download:
+                self.assertFalse(anyvm.stream_image("http://host/a.zst", len))
+                self.assertEqual(download.call_count, 0)
+
+    def test_image_without_an_end(self):
+        url = self.serve_release(self.split(bytes(1100), 100))
+        with mock.patch.object(anyvm, "IMAGE_PART_BYTES", 100):
+            self.assertFalse(anyvm.stream_image(url + "a.zst", len))
 
 
 class SshSetupTest(TempDirCase):

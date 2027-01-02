@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1055,7 +1056,7 @@ class MainHeadlessTests(unittest.TestCase):
     @staticmethod
     def leftovers(*directories):
         return [name for directory in directories if directory.exists()
-                for name in os.listdir(directory) if name.endswith(".part")]
+                for name in os.listdir(directory) if ".part" in name]
 
     IMAGE = "alpine-3.24.qcow2.zst"
     KEYS = ("alpine-3.24-host.id_rsa", "alpine-3.24-id_rsa.pub")
@@ -1105,13 +1106,68 @@ class MainHeadlessTests(unittest.TestCase):
 
         self.patch(AV, "download_file", mock.Mock(side_effect=download))
         self.patch(AV, "download_optional_parts", mock.Mock(return_value=True))
+        self.patch(AV, "unzstd_url", mock.Mock(return_value=False))
         self.patch(AV, "check_url_exists", mock.Mock(side_effect=lambda url, *_: profile or ".qcow2" in url))
         self.patch(AV, "private_key_too_open", mock.Mock(return_value=None))
         self.patch(AV.subprocess, "call", unpack)
         self.launch.reset_mock()
         self.launch.side_effect = OSError("stopped at launch")
-        _, _, stderr = self.invoke("--builder", "2.9.0", "--release", "3.24", "--vnc", "off", *args)
+        code, _, stderr = self.invoke("--builder", "2.9.0", "--release", "3.24", "--vnc", "off", *args)
+        self.assertEqual(code == 0, stderr == "")
         return stderr, sorted(asked)
+
+    def test_download_only(self):
+        cached = ("--snapshot", "--cache-dir", str(self.root / "cache"))
+        for args, image_dir in (((), self.data_dir), (cached, self.root / "cache")):
+            with self.subTest(args=args):
+                self.find_qemu.return_value = None
+                with mock.patch.object(AV.shutil, "which", lambda name: name if name == "zstd" else None):
+                    stderr, asked = self.first_start("--download-only", *args)
+                self.assertEqual(stderr, "")
+                self.assertEqual(len(asked), 4)
+                self.launch.assert_not_called()
+                self.assertTrue((image_dir / "alpine" / "v2.9.0" / "alpine-3.24.qcow2").exists())
+                self.assertEqual(self.leftovers(*(top / "alpine" / "v2.9.0" for top in (self.data_dir, image_dir))), [])
+                # The start after it downloads nothing any more.
+                self.find_qemu.return_value = self.qemu_bin
+                self.assertEqual(self.first_start(*args)[1], [])
+                self.launch.assert_called_once()
+                self.data_dir = self.root / "data2"
+
+    def test_download_only_fails_like_a_start(self):
+        for index, (name, expected, args) in enumerate((
+                (self.IMAGE, "Failed to download image", ()),
+                (self.KEYS[0], "Could not download " + self.KEYS[0], ()),
+                (self.KEYS[1], "Could not download the guest's " + self.KEYS[1], ("--accept-vm-ssh",)),
+                (self.KEYS[1], "Could not download the guest's " + self.KEYS[1], ("--sync", "sshfs")))):
+            self.data_dir = self.root / "data{}".format(index)
+            with self.subTest(name, args=args), self.downloads_end():
+                self.assertIn(expected, self.first_start("--download-only", *args, fail=(name,))[0])
+        for flag in (("--dry-run",), ("--attach",), ("--qcow2", str(self.image)),
+                     ("--status-file", str(self.status_path))):
+            self.assert_cli_error(("--download-only",) + flag,
+                                  "--download-only conflicts with {}.".format(flag[0]))
+        self.assert_cli_error(("--download-only", "--", "false"), "--download-only conflicts with -- <cmd>.")
+
+    def test_download_only_gets_the_firmware(self):
+        for args, expected in ((("--download-only",), 1), ((), 0)):
+            stderr, asked = self.first_start("--firmware", "https://host/CODE.fd", *args)
+            self.assertEqual(sum(name == "CODE.fd" for name, _ in asked), expected)
+            self.assertEqual((stderr == "", self.launch.called), (bool(args), not args))
+
+    def test_download_only_gets_the_kernel_of_the_guest(self):
+        kernel = "alpine-3.24-kernel"
+        profile = {"machine_type": "microvm", "kernel_asset": kernel, "kernel_append": "root=ld4a"}
+        stderr, asked = self.first_start("--download-only", profile=profile, fail=(kernel,))
+        self.assertIn("Could not download " + kernel, stderr)
+        stderr, asked = self.first_start("--download-only", profile=profile)
+        self.assertEqual((stderr, [name for name, _ in asked]), ("", [kernel]))
+
+    def test_no_parallel_port_on_a_pc(self):
+        for arch, expected in (("x86_64", ["none"]), ("i386", ["none"]), ("aarch64", [])):
+            with self.subTest(arch):
+                self.assertEqual(self.options(self.dry_run("--arch", arch, "--firmware", str(self.firmware)),
+                                              "-parallel"), expected)
 
     def test_small_files_download_beside_the_image(self):
         small = self.KEYS + (self.PROFILE,)
@@ -1498,7 +1554,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.assertEqual((home / ".ssh" / "authorized_keys").read_text(),
                          "content of alpine-3.24-id_rsa.pub\n")
 
-    def image_run(self, extract, *args, parts=True, ending=".zst"):
+    def image_run(self, extract, *args, parts=True, ending=".zst", stream=lambda url, dest, debug: False):
         """Run up to launch_qemu() with an image that is still compressed."""
         def download(url, dest, debug=False):
             Path(dest).write_bytes(b"compressed")
@@ -1520,6 +1576,7 @@ class MainHeadlessTests(unittest.TestCase):
         self.launch.side_effect = OSError("stopped at launch")
         with mock.patch.object(AV, "download_file", download), \
                 mock.patch.object(AV, "download_optional_parts", optional_parts), \
+                mock.patch.object(AV, "unzstd_url", stream), \
                 mock.patch.object(AV, "check_url_exists", lambda url, *rest: url.endswith(ending)), \
                 mock.patch.object(AV.subprocess, "call", call), \
                 self.downloads_end():
@@ -1560,6 +1617,37 @@ class MainHeadlessTests(unittest.TestCase):
         self.assertIn("stopped at launch", stderr)
         self.assertEqual((self.root / image).read_bytes(), b"whole image")
 
+    def test_image_is_extracted_while_it_downloads(self):
+        image = "data/alpine/v2.9.0/alpine-3.24.qcow2"
+        other = image + ".zst"  # of another run, which extracts it next
+        urls = []
+
+        def stream(url, dest, debug):
+            urls.append(url)
+            Path(dest).write_bytes(b"whole image")
+            (self.root / other).write_bytes(b"compressed")
+            return True
+
+        killed = self.root / (other + ".part.1-0123abcd")
+        killed.parent.mkdir(parents=True)
+        killed.write_bytes(b"half")
+        now = time.time()
+        self.patch(AV.time, "time", lambda: now + 25 * 3600)
+
+        code, _, stderr = self.image_run(self.forbidden("extraction"), stream=stream)
+        self.assertIn("stopped at launch", stderr)
+        self.assertEqual([url.split("/")[-2:] for url in urls], [["v2.9.0", "alpine-3.24.qcow2.zst"]])
+        self.assertEqual(self.image_files(), [image, other])
+        self.assertEqual((self.root / image).read_bytes(), b"whole image")
+
+    def test_image_downloaded_before_is_not_downloaded_again(self):
+        packed = self.data_dir / "alpine" / "v2.9.0" / "alpine-3.24.qcow2.zst"
+        packed.parent.mkdir(parents=True)
+        packed.write_bytes(b"compressed")
+        code, _, stderr = self.image_run(lambda target: target.write_bytes(b"whole image") and 0,
+                                         stream=self.forbidden("download"))
+        self.assertIn("stopped at launch", stderr)
+
     def test_extraction_without_an_image_stops_the_run(self):
         _, _, stderr = self.image_run(lambda target: 0)
         self.assertIn("Extraction failed", stderr)
@@ -1578,7 +1666,8 @@ class MainHeadlessTests(unittest.TestCase):
         image = self.data_dir / "alpine" / "v2.9.0" / "alpine-3.24.qcow2"
         for rc in (1, 0):
             with self.subTest(rc=rc):
-                _, _, stderr = self.image_run(lambda out: out.write(b"image") and rc, ending=".xz")
+                _, _, stderr = self.image_run(lambda out: out.write(b"image") and rc, ending=".xz",
+                                              stream=self.forbidden("zstd"))
                 self.assertIn("xz extraction failed" if rc else "stopped at launch", stderr)
                 self.assertEqual(image.exists(), not rc)
 

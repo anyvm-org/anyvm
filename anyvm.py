@@ -6,6 +6,7 @@ import sys
 import os
 import platform
 import posixpath
+import queue
 import signal
 import subprocess
 import time
@@ -2969,6 +2970,9 @@ Options:
                          images) elsewhere. An installed copy never writes into
                          its own package directory.
   --cache-dir <dir>      Directory to cache extracted qcow2 files (avoids re-download and re-extract).
+  --download-only        Download and unpack the image and its key files, then
+                         exit. Needs no QEMU; a start with the same --data-dir
+                         and --cache-dir uses them.
   --dry-run              Print the QEMU argument list as JSON and exit. Uses
                          local images and firmware; creates no files and downloads nothing.
   --qcow2-sha256 <hex>   Verify the local --qcow2 file's SHA-256 (64 hex digits).
@@ -3658,13 +3662,9 @@ def check_url_exists(url, debug=False):
     # three minutes of API retries then surfaced as "Unsupported OS".
     return probe_url(url, debug) is True
 
-def partial_path(dest):
-    """Name to write dest's content under until it is complete; os.replace()
-    it over dest then. The checks for an existing file are bare
-    os.path.exists() calls, so a file cut short must never carry dest's own
-    name. The name is unique, because two runs may fetch the same file at
-    once. The file is removed when this run ends without renaming it, and a
-    day later when the run was killed."""
+def remove_old_partials(dest):
+    """Remove the files that killed runs left under a partial_path(dest) a day
+    ago."""
     directory, name = os.path.split(dest)
     ours = re.compile(re.escape(name) + r"(\.part\.\d+-[0-9a-f]{8})+\Z")
     try:
@@ -3678,6 +3678,16 @@ def partial_path(dest):
                     os.remove(old)
     except OSError:
         pass
+
+
+def partial_path(dest):
+    """Name to write dest's content under until it is complete; os.replace()
+    it over dest then. The checks for an existing file are bare
+    os.path.exists() calls, so a file cut short must never carry dest's own
+    name. The name is unique, because two runs may fetch the same file at
+    once. The file is removed when this run ends without renaming it, and a
+    day later when the run was killed."""
+    remove_old_partials(dest)
     part = "{}.part.{}-{}".format(dest, os.getpid(), binascii.hexlify(os.urandom(4)).decode("ascii"))
     atexit.register(remove_quietly, part)
     return part
@@ -3718,137 +3728,136 @@ def copy_complete(src, dest):
         raise
 
 
+# One request of download_ranges() asks for this much, and at most this many
+# pieces are on their way or in memory.
+RANGE_BYTES = 8 * 1024 * 1024
+RANGES_AHEAD = 8
+
+
+def download_ranges(url, size, write, show_progress=False, debug=False):
+    """Download the size bytes at url with four threads and pass them to
+    write() in order. Returns False when a piece could not be downloaded; an
+    error of write() goes to the caller."""
+    jobs = queue.Queue()
+    stop_event = threading.Event()
+    progress_lock = threading.Lock()
+    downloaded = [0]
+    last_percent = [-1]
+    # GitHub redirects a release asset to a signed URL. The next pieces come
+    # from there without the detour, until it fails: it expires.
+    source = [url]
+
+    def update_progress(count):
+        with progress_lock:
+            downloaded[0] += count
+            percent = int(downloaded[0] * 100 / size)
+            if percent != last_percent[0]:
+                last_percent[0] = percent
+                sys.stdout.write("\r  {:3d}% ({:.1f}/{:.1f} MB)".format(
+                    percent,
+                    downloaded[0] / (1024 * 1024.0),
+                    size / (1024 * 1024.0)
+                ))
+                sys.stdout.flush()
+
+    def fetch(start):
+        # A server (or middlebox) can close the connection early, in which
+        # case resp.read() returns b"" without raising. So count the bytes
+        # that arrive, and ask again for the rest.
+        expected = min(RANGE_BYTES, size - start)
+        data = bytearray()
+        max_attempts = 5
+        for attempt in range(1, max_attempts + 1):
+            if stop_event.is_set():
+                break
+            req = Request(source[0])
+            req.add_header('User-Agent', 'python-qemu-script')
+            req.add_header('Range', 'bytes={}-{}'.format(start + len(data), start + expected - 1))
+            error = "connection closed"
+            try:
+                resp = urlopen(req, timeout=DOWNLOAD_TIMEOUT)
+                try:
+                    code = resp.getcode()
+                    total = (resp.headers.get('Content-Range') or "").rpartition("/")[2].strip()
+                    if code != 206 or (total.isdigit() and int(total) != size):
+                        # The server ignored the Range header and is sending
+                        # the whole file, or the file has changed since its
+                        # size was asked for. Another attempt gives the same.
+                        debuglog(debug, "piece at {}: HTTP {}, a file of {} instead of {} bytes".format(
+                            start, code, total or "?", size))
+                        return None
+                    source[0] = resp.geturl()
+                    while len(data) < expected and not stop_event.is_set():
+                        chunk = resp.read(min(128 * 1024, expected - len(data)))
+                        if not chunk:
+                            break
+                        data += chunk
+                        if show_progress and not stop_event.is_set():
+                            update_progress(len(chunk))
+                finally:
+                    resp.close()
+            except Exception as exc:
+                error = exc
+            if len(data) == expected:
+                return data
+            if stop_event.is_set():
+                return None
+            debuglog(debug, "piece at {} attempt {}: got {} of {} bytes: {}".format(
+                start, attempt, len(data), expected, error))
+            source[0] = url
+            time.sleep(2)
+        return None
+
+    def worker():
+        for start, answer in iter(jobs.get, None):
+            try:
+                answer.put(fetch(start))
+            finally:
+                answer.put(None)  # without a piece: the caller waits for one
+
+    num_threads = min(4, (size + RANGE_BYTES - 1) // RANGE_BYTES)
+    debuglog(debug, "download: {} bytes, threads {}".format(size, num_threads))
+    start = 0
+    answers = collections.deque()
+    try:
+        for _ in range(num_threads):
+            t = threading.Thread(target=worker)
+            t.daemon = True
+            t.start()
+        while start < size or answers:
+            while start < size and len(answers) < RANGES_AHEAD:
+                answers.append(queue.Queue())
+                jobs.put((start, answers[-1]))
+                start += RANGE_BYTES
+            data = answers.popleft().get()
+            if data is None:
+                return False
+            write(data)
+            data = None  # its memory is for the next piece
+        return True
+    finally:
+        stop_event.set()
+        for _ in range(num_threads):
+            jobs.put(None)
+        if show_progress:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+
+
 def download_file_multithread(url, dest, total_size, show_progress, debug=False):
     tmp_dest = partial_path(dest)
     try:
         with open(tmp_dest, 'wb') as f:
-            f.truncate(total_size)
-    except IOError:
-        remove_quietly(tmp_dest)
-        return False
-
-    num_threads = min(4, max(1, total_size // (8 * 1024 * 1024)))
-    chunk_size = (total_size + num_threads - 1) // num_threads
-    progress_lock = threading.Lock()
-    downloaded = [0]
-    last_percent = [-1]
-    errors = []
-    stop_event = threading.Event()
-    debuglog(debug, "multithread download: {} bytes, threads {}, chunk {}".format(total_size, num_threads, chunk_size))
-
-    def update_progress():
-        if not show_progress:
-            return
-        percent = int(downloaded[0] * 100 / total_size)
-        if percent != last_percent[0]:
-            last_percent[0] = percent
-            sys.stdout.write("\r  {:3d}% ({:.1f}/{:.1f} MB)".format(
-                percent,
-                downloaded[0] / (1024 * 1024.0),
-                total_size / (1024 * 1024.0)
-            ))
-            sys.stdout.flush()
-
-    def worker(start, end):
-        # A server (or middlebox) can close the connection early, in which
-        # case resp.read() returns b"" without raising. Treating that EOF as
-        # completion silently truncates the chunk, so track how many bytes
-        # actually arrived and resume the remaining range until complete.
-        expected = end - start + 1
-        got = 0
-        attempts = 0
-        max_attempts = 5
-        try:
-            with open(tmp_dest, 'r+b') as f:
-                f.seek(start)
-                while got < expected and not stop_event.is_set():
-                    attempts += 1
-                    if attempts > max_attempts:
-                        raise IOError("range {}-{} incomplete after {} attempts: got {} of {} bytes".format(
-                            start, end, max_attempts, got, expected))
-                    req = Request(url)
-                    req.add_header('User-Agent', 'python-qemu-script')
-                    req.add_header('Range', 'bytes={}-{}'.format(start + got, end))
-                    try:
-                        resp = urlopen(req, timeout=DOWNLOAD_TIMEOUT)
-                    except Exception as exc:
-                        debuglog(debug, "worker range {}-{} attempt {} open failed: {}".format(
-                            start, end, attempts, exc))
-                        time.sleep(2)
-                        continue
-                    code = resp.getcode()
-                    if code != 206 and not (code == 200 and start + got == 0):
-                        # 200 on a resumed offset means the server ignored the
-                        # Range header and is sending the whole file.
-                        try:
-                            resp.close()
-                        except Exception:
-                            pass
-                        raise IOError("server ignored range request (HTTP {})".format(code))
-                    try:
-                        while got < expected and not stop_event.is_set():
-                            chunk = resp.read(min(128 * 1024, expected - got))
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            got += len(chunk)
-                            if show_progress:
-                                with progress_lock:
-                                    downloaded[0] += len(chunk)
-                                    update_progress()
-                    except Exception as exc:
-                        debuglog(debug, "worker range {}-{} attempt {} read failed at {}: {}".format(
-                            start, end, attempts, got, exc))
-                        time.sleep(2)
-                    finally:
-                        try:
-                            resp.close()
-                        except Exception:
-                            pass
-                    if got < expected:
-                        debuglog(debug, "worker range {}-{} attempt {} short: got {} of {} bytes; resuming".format(
-                            start, end, attempts, got, expected))
-        except Exception as e:
-            stop_event.set()
-            with progress_lock:
-                errors.append(e)
-            debuglog(debug, "worker range {}-{} failed: {}".format(start, end, e))
-
-    threads = []
-    for index in range(num_threads):
-        start = index * chunk_size
-        end = min(total_size - 1, start + chunk_size - 1)
-        if start > end:
-            break
-        t = threading.Thread(target=worker, args=(start, end))
-        t.daemon = True
-        t.start()
-        threads.append(t)
-        debuglog(debug, "started worker {} range {}-{}".format(index, start, end))
-
-    for t in threads:
-        t.join()
-    debuglog(debug, "all workers finished")
-
-    if show_progress:
-        sys.stdout.write("\n")
-        sys.stdout.flush()
-
-    if errors or stop_event.is_set():
-        remove_quietly(tmp_dest)
-        debuglog(debug, "multithread download failed; errors: {}".format(errors))
-        return False
-
-    try:
-        if hasattr(os, 'replace'):
+            complete = download_ranges(url, total_size, f.write, show_progress, debug)
+        if complete:
             os.replace(tmp_dest, dest)
-        else:
-            shutil.move(tmp_dest, dest)
-    except Exception:
+    except OSError as exc:
+        debuglog(debug, "could not write {}: {}".format(dest, exc))
+        complete = False
+    if not complete:
         remove_quietly(tmp_dest)
-        return False
-    debuglog(debug, "multithread download succeeded: {}".format(dest))
-    return True
+    debuglog(debug, "multithread download {}: {}".format("succeeded" if complete else "failed", dest))
+    return complete
 
 def download_file(url, dest, debug=False, progress=True):
     """Download url to dest. True on success; on failure dest is not created,
@@ -4015,6 +4024,72 @@ def download_optional_parts(base_url, base_path, max_parts=9, debug=False):
             return False
         last_piece = os.path.getsize(base_path) - before
     log("Error: image has more than {} parts after {}".format(max_parts, base_url))
+    return False
+
+
+def stream_image(url, write, debug=False):
+    """Pass the compressed image at url, with all its parts (see
+    download_optional_parts()), to write(). Returns False when it could not
+    be downloaded completely."""
+    part_url = url
+    for idx in range(1, 11):
+        log("Downloading and extracting " + part_url)
+        size, can_range = get_remote_file_info(part_url, debug)
+        if not can_range or size <= 0:
+            debuglog(debug, "range not supported or size unknown (size {}, can_range {})".format(size, can_range))
+            return False
+        if not download_ranges(part_url, size, write, sys.stdout.isatty(), debug):
+            return False
+        if size != IMAGE_PART_BYTES:
+            return True
+        part_url = "{}.{}".format(url, idx)
+        exists = probe_url(part_url, debug)
+        if not exists:
+            return exists is False
+    return False
+
+
+class ZstdEnded(Exception):
+    """zstd takes no more data."""
+
+
+def unzstd_url(url, dest, debug=False):
+    """Download the .zst image at url and extract it to dest at the same
+    time, without the compressed file on the disk. Returns False when zstd is
+    missing or the download failed; an image that zstd refuses ends the run."""
+    try:
+        zstd = subprocess.Popen(["zstd", "-d", "-q", "-o", dest], stdin=subprocess.PIPE)
+    except OSError:
+        return False
+
+    def feed(action, *data):
+        try:
+            action(*data)
+        except OSError as exc:
+            raise ZstdEnded(exc)
+
+    extracted = None  # unknown while zstd has only a part of the image
+    try:
+        if stream_image(url, lambda data: feed(zstd.stdin.write, data), debug):
+            feed(zstd.stdin.close)
+            extracted = zstd.wait() == 0
+    except ZstdEnded as exc:
+        debuglog(debug, "zstd does not read any more: {}".format(exc))
+        extracted = False
+    finally:
+        if not extracted:
+            zstd.kill()
+            try:
+                zstd.stdin.close()
+            except OSError:
+                pass
+            zstd.wait()
+            remove_quietly(dest)
+    if extracted:
+        return True
+    if extracted is False:
+        fatal("zstd extraction failed (re-run to download again)")
+    log("Falling back to a download before the extraction...")
     return False
 
 
@@ -9871,6 +9946,7 @@ def _main(status_holder):
         'enable_ipv6': False,
         'debug': False,
         'dry_run': False,
+        'download_only': False,
         'qcow2': "",
         'seed': None,
         'cachedir': "",
@@ -10053,6 +10129,8 @@ def _main(status_holder):
             config['debug'] = True
         elif arg == "--dry-run":
             config['dry_run'] = True
+        elif arg == "--download-only":
+            config['download_only'] = True
         elif arg == "--public":
             config['public'] = True
         elif arg == "--public-vnc":
@@ -10170,6 +10248,15 @@ def _main(status_holder):
                               ("--mon off", config['qmon'].lower() == "off")):
             if enabled:
                 fatal("--dns-server conflicts with {}.".format(flag))
+    if config['download_only']:
+        for flag, enabled in (
+                ("--attach", config['attach']),
+                ("--dry-run", config['dry_run']),
+                ("--qcow2", config['qcow2']),
+                ("--status-file", config['status_file'] is not None),
+                ("-- <cmd>", ssh_passthrough)):
+            if enabled:
+                fatal("--download-only conflicts with {}.".format(flag))
     if config['dry_run'] and config['attach']:
         fatal("--dry-run conflicts with --attach.")
     if config['status_file'] is not None and config['attach']:
@@ -10506,13 +10593,14 @@ def _main(status_holder):
     # ensure_pinned_qemu() (riscv64/s390x/ppc64 family); the late check
     # after that substitution still covers them.
     missing_deps = []
-    if config['arch'] not in ("riscv64", "s390x", "powerpc64", "powerpc64le",
-                              "ppc64", "ppc64le", "loongarch64", "armv7"):
+    if not config['download_only'] and config['arch'] not in (
+            "riscv64", "s390x", "powerpc64", "powerpc64le",
+            "ppc64", "ppc64le", "loongarch64", "armv7"):
         early_bin_name = qemu_binary_name(config['arch'])
         if not find_qemu(early_bin_name):
             missing_deps.append(qemu_missing_label(config['arch'], early_bin_name))
     if not config['dry_run']:
-        if not config['ssh_disabled'] and not shutil.which("ssh"):
+        if not config['ssh_disabled'] and not config['download_only'] and not shutil.which("ssh"):
             missing_deps.append("ssh")
         if not config['qcow2'] and not shutil.which("zstd"):
             missing_deps.append("zstd")
@@ -11154,82 +11242,85 @@ def _main(status_holder):
                 duration = time.time() - start_time
                 debuglog(config['debug'], "Copying from cache took {:.2f} seconds".format(duration))
             else:
-                # Cache miss or no cache-dir: download and extract
-                if not os.path.exists(ova_file):
-                    # Under a partial name until every part is there: the
-                    # next run would skip the download of an ova_file that
-                    # exists and extract half an image.
-                    ova_part = partial_path(ova_file)
-                    if download_file(zst_link, ova_part, config['debug']):
-                        if not download_optional_parts(zst_link, ova_part, debug=config['debug']):
-                            remove_quietly(ova_part)
-                            fatal("Image download incomplete (removed partial "
-                                  "download; re-run to download again)")
-                        os.replace(ova_part, ova_file)
-
-                if not os.path.exists(ova_file):
-                    fatal("Failed to download image: " + ova_file)
-                
-                log("Extracting " + ova_file)
-                extract_start_time = time.time()
-                
-                def cmd_exists(cmd):
-                    test_cmd = [cmd, '--version']
-                    try:
-                        startupinfo = None
-                        if IS_WINDOWS:
-                            startupinfo = subprocess.STARTUPINFO()
-                            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                        subprocess.call(test_cmd, stdout=DEVNULL, stderr=DEVNULL, startupinfo=startupinfo)
-                        return True
-                    except:
-                        return False
-
+                # Cache miss or no cache-dir: download and extract, both at once
+                # if possible.
                 # A run killed during the extraction must not leave half an
                 # image under qcow_name: the next run would boot it.
                 qcow_part = partial_path(qcow_name)
-                if ova_file.endswith('.zst'):
-                    if not cmd_exists('zstd'):
-                        msg = "Error: 'zstd' command not found. This is required to extract the image.\n"
-                        if IS_WINDOWS:
-                            msg += "Please install it via winget: winget install facebook.zstd\n"
-                        else:
-                            msg += "Please install it via your package manager (e.g. apt install zstd, brew install zstd)\n"
-                        fatal(msg)
-                    if subprocess.call(['zstd', '-d', ova_file, '-o', qcow_part]) != 0:
-                        # Remove the corrupt archive (and any partial output)
-                        # so the next run re-downloads instead of failing on
-                        # the same bad file forever.
-                        for stale in (ova_file, qcow_part):
-                            remove_quietly(stale)
-                        fatal("zstd extraction failed (removed corrupt download; re-run to download again)")
-                elif ova_file.endswith('.xz'):
-                    if not cmd_exists('xz'):
-                        msg = "Error: 'xz' command not found. This is required to extract the image.\n"
-                        if IS_WINDOWS:
-                            msg += "Please install it via winget: winget install Tukaani.XZ\n"
-                        else:
-                            msg += "Please install it via your package manager (e.g. apt install xz-utils, brew install xz)\n"
-                        fatal(msg)
-                    xz_failed = False
-                    with open(qcow_part, 'wb') as f:
-                        if subprocess.call(['xz', '-d', '-c', ova_file], stdout=f) != 0:
-                            xz_failed = True
-                    if xz_failed:
-                        for stale in (ova_file, qcow_part):
-                            remove_quietly(stale)
-                        fatal("xz extraction failed (removed corrupt download; re-run to download again)")
-                extract_duration = time.time() - extract_start_time
-                debuglog(config['debug'], "Extraction took {:.2f} seconds".format(extract_duration))
+                remove_old_partials(ova_file)
+                extracted = (ova_file.endswith('.zst') and not os.path.exists(ova_file)
+                             and unzstd_url(zst_link, qcow_part, config['debug']))
+                if not extracted:
+                    if not os.path.exists(ova_file):
+                        # Under a partial name until every part is there: the
+                        # next run would skip the download of an ova_file that
+                        # exists and extract half an image.
+                        ova_part = partial_path(ova_file)
+                        if download_file(zst_link, ova_part, config['debug']):
+                            if not download_optional_parts(zst_link, ova_part, debug=config['debug']):
+                                remove_quietly(ova_part)
+                                fatal("Image download incomplete (removed partial "
+                                      "download; re-run to download again)")
+                            os.replace(ova_part, ova_file)
+
+                    if not os.path.exists(ova_file):
+                        fatal("Failed to download image: " + ova_file)
+                
+                    log("Extracting " + ova_file)
+                    extract_start_time = time.time()
+                
+                    def cmd_exists(cmd):
+                        test_cmd = [cmd, '--version']
+                        try:
+                            startupinfo = None
+                            if IS_WINDOWS:
+                                startupinfo = subprocess.STARTUPINFO()
+                                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                            subprocess.call(test_cmd, stdout=DEVNULL, stderr=DEVNULL, startupinfo=startupinfo)
+                            return True
+                        except:
+                            return False
+
+                    if ova_file.endswith('.zst'):
+                        if not cmd_exists('zstd'):
+                            msg = "Error: 'zstd' command not found. This is required to extract the image.\n"
+                            if IS_WINDOWS:
+                                msg += "Please install it via winget: winget install facebook.zstd\n"
+                            else:
+                                msg += "Please install it via your package manager (e.g. apt install zstd, brew install zstd)\n"
+                            fatal(msg)
+                        if subprocess.call(['zstd', '-d', ova_file, '-o', qcow_part]) != 0:
+                            # Remove the corrupt archive (and any partial output)
+                            # so the next run re-downloads instead of failing on
+                            # the same bad file forever.
+                            for stale in (ova_file, qcow_part):
+                                remove_quietly(stale)
+                            fatal("zstd extraction failed (removed corrupt download; re-run to download again)")
+                    elif ova_file.endswith('.xz'):
+                        if not cmd_exists('xz'):
+                            msg = "Error: 'xz' command not found. This is required to extract the image.\n"
+                            if IS_WINDOWS:
+                                msg += "Please install it via winget: winget install Tukaani.XZ\n"
+                            else:
+                                msg += "Please install it via your package manager (e.g. apt install xz-utils, brew install xz)\n"
+                            fatal(msg)
+                        xz_failed = False
+                        with open(qcow_part, 'wb') as f:
+                            if subprocess.call(['xz', '-d', '-c', ova_file], stdout=f) != 0:
+                                xz_failed = True
+                        if xz_failed:
+                            for stale in (ova_file, qcow_part):
+                                remove_quietly(stale)
+                            fatal("xz extraction failed (removed corrupt download; re-run to download again)")
+                    extract_duration = time.time() - extract_start_time
+                    debuglog(config['debug'], "Extraction took {:.2f} seconds".format(extract_duration))
                 
                 if not os.path.exists(qcow_part):
                     fatal("Extraction failed")
                 
                 # Delete zst from data-dir
-                try:
-                    os.remove(ova_file)
-                except OSError:
-                    pass
+                if not extracted:
+                    remove_quietly(ova_file)
                 
                 if cached_qcow2:
                     # Populate the cache. --cache-dir is always an explicit
@@ -11602,6 +11693,16 @@ def _main(status_holder):
             fatal("Guest profile prom_env must be a list of name=value "
                   "strings -- the builder release is malformed; re-check "
                   "{}.profile.json".format(vm_name))
+
+    # --firmware also takes an http(s) URL: fetch it once here, into the VM's
+    # own directory, so every arch branch below sees a local path.
+    if is_url(config['firmware']):
+        config['firmware'] = fetch_firmware_url(config['firmware'], output_dir, vm_name,
+                                               config['debug'], offline=config['dry_run'])
+
+    if config['download_only']:
+        log("Downloaded: " + qcow_name)
+        return 0
 
     vm_user = "user" if config['os'] == "haiku" else "root"
 
@@ -12799,12 +12900,6 @@ def _main(status_holder):
         debuglog(config['debug'],
                  "NetBSD vioif: withdrawing CTRL_VQ -> {}".format(net_card))
 
-    # --firmware also takes an http(s) URL: fetch it once here, into the VM's
-    # own directory, so every arch branch below sees a local path.
-    if is_url(config['firmware']):
-        config['firmware'] = fetch_firmware_url(config['firmware'], output_dir, vm_name,
-                                               config['debug'], offline=config['dry_run'])
-
     def firmware_vars_path(name):
         """File of the UEFI variables. --snapshot starts from fresh ones each
         time, in a file of its own, so that the variables normal runs have
@@ -13688,6 +13783,8 @@ def _main(status_holder):
             "-machine", machine_opts,
             "-cpu", cpu_opts,
             "-device", "{},netdev=net0".format(net_card),
+            # No parallel port: FreeBSD's lpt driver takes 1.6s to probe it.
+            "-parallel", "none",
         ])
         if microvm_kernel_file:
             # Direct kernel boot + the modern (non-legacy) virtio-mmio
